@@ -97,6 +97,13 @@ final class ReconContext: @unchecked Sendable {
             if requests.count < 250 && !requests.contains(where: { $0.method + " " + $0.url.path == key }) { requests.append(q) }
         }
     }
+    private(set) var apiGETs: [URL] = []                   // full same-origin GET URLs the signed-in app requested
+    func addAPIGET(_ u: URL) {
+        locked {
+            let key = u.path + "?" + (u.query ?? "")
+            if apiGETs.count < 200 && !apiGETs.contains(where: { $0.path + "?" + ($0.query ?? "") == key }) { apiGETs.append(u) }
+        }
+    }
     func addPageURL(_ u: String) { locked { if pageURLs.count < 100 && !pageURLs.contains(u) { pageURLs.append(u) } } }
     func addRoute(_ r: String) { locked { if spaRoutes.count < 120 { spaRoutes.insert(r) } } }
     private(set) var externals: [String] = []
@@ -250,6 +257,8 @@ enum Extract {
                 if let v = m.firstMatch(#"(?<=\#(n)=)[^"'`&\s$]{4,200}"#), v.hasPrefix("http") { ctx.addExample(n, v) }
             }
         }
+        // Parameters glued on in code: +"?report_id="+n  or  `${base}?orderId=${id}`
+        each(#"["'`]\?([A-Za-z_][A-Za-z0-9_\-]{1,40})=["'`$]"#, group: 1) { n, _ in ctx.addParams("*", [n]) }
         // Route fragments that code concatenates onto a parent ("/rest/admin" + "/application-configuration")
         var routeAt: [(Int, String)] = []
         each(#"[}"'`]\.?(/(?:api|v\d+|rest|admin|internal|b2b|users?|account|accounts|orders?|payments?)(?:/[A-Za-z0-9_\-]+)*)["'`]"#, group: 1) { p, loc in routeAt.append((loc, p)) }
@@ -300,6 +309,12 @@ enum Extract {
         each(#"[}"'`]\.?(/(?:api|v\d+|graphql|rest|auth|admin|users?|me|account|accounts|profile|internal|private|orders?|payments?|tips?|uploads?|file-upload|b2b|redirect|support|search|webhooks?|callback|oauth|login|logout|register|signup|reset|checkout|basket|cart)(?:/[A-Za-z0-9_\-.{}:$]*)*)(?:\?[A-Za-z0-9_\-=&]*)?["'`]"#, group: 1) { p, _ in
             guard !p.matches(#"\.(js|css|png|jpe?g|svg|gif|webp|woff2?|ico|map|html?)$"#), p.count < 120 else { return }
             ctx.addPath(p, source: source)
+        }
+        // Route constants with placeholders, e.g. "api/v2/vehicle/<carId>/location" or "/users/:id" (kept as /…/{carId}/…)
+        each(#"["'`](/?(?:api|v\d+)/[A-Za-z0-9_\-./]*(?:<[A-Za-z_]\w{0,30}>|\{[A-Za-z_]\w{0,30}\})[A-Za-z0-9_\-./<>{}]*)["'`]"#, group: 1) { p, _ in
+            var t = p.replacingOccurrences(of: #"<([A-Za-z_]\w*)>"#, with: "{$1}", options: .regularExpression)
+            if !t.hasPrefix("/") { t = "/" + t }
+            if t.count < 120 { ctx.addPath(t, source: source) }
         }
         // Secrets
         let range = NSRange(text.startIndex..., in: text)

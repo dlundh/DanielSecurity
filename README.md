@@ -134,7 +134,7 @@ A read-only probe tests the Next.js middleware authorization bypass (`x-middlewa
 
 ```bash
 python3 Scripts/vulnerable_server.py 48765 &
-$APP --selftest http://127.0.0.1:48765      # 44 checks: each detector must fire on its vulnerable case and stay quiet on its safe twin
+$APP --selftest http://127.0.0.1:48765      # 48 checks: each detector must fire on its vulnerable case and stay quiet on its safe twin
 ```
 
 **Benchmark.** DanielSecurity is measured against OWASP Juice Shop, a deliberately vulnerable shop with published flaws, using `Scripts/benchmark/juiceshop.py`. The ground truth is 22 flaws a scanner with two user accounts could find in principle. Current result: **17/22 (77%)**, up from 15/22 before the browser crawl and request-body testing.
@@ -152,7 +152,13 @@ $APP --selftest http://127.0.0.1:48765      # 44 checks: each detector must fire
 
 Still missed: XSS on the order-tracking page, NoSQL injection in review edits (needs a write the crawler doesn't make), rate limiting, outdated components in a downloadable backup file, and the chatbot.
 
-A second benchmark, OWASP crAPI (`Scripts/benchmark/crapi.py`, 12 API flaws), currently scores **0/12**. The signed-in crawl now sees crAPI's real API calls (dashboard, vehicles, posts, orders, mechanic reports), but the cross-user tests don't yet reuse those requests. That's the next piece of work.
+A second benchmark, OWASP crAPI (`Scripts/benchmark/crapi.py`, 12 API flaws), scores **2/12**: another user's vehicle location, and community posts leaking other users' emails. It also finds one real flaw that isn't on that list: user A can read other users' orders. Most of the rest need actions DanielSecurity deliberately doesn't take: deleting other users' videos, editing orders, contacting a mechanic, or redeeming coupons.
+
+**Cross-user tests from the signed-in crawl.** The GET requests the app really makes, including their query strings, feed the cross-user tests alongside routes mined from the JavaScript (including placeholder routes like `/vehicle/<carId>/location`).
+- IDs that appear in user A's responses but aren't A's (from feeds, lists and comments) are swapped into ID slots. So are small numbers for numeric IDs.
+- It's a leak if the response comes back with someone else's email address.
+- Endpoints that hand an ordinary user other people's email addresses are reported as excessive data exposure.
+- All of these are GET requests made with your own test account.
 
 ```bash
 docker run -d --name ds-juice -p 127.0.0.1:3000:3000 bkimminich/juice-shop

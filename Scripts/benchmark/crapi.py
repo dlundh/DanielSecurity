@@ -18,9 +18,9 @@ BASE = "http://127.0.0.1:8888"
 
 # (flaw, kind, check-ID prefixes, text that must appear in the finding's resource or title)
 GROUND_TRUTH = [
-    ("BOLA: another user's vehicle location (GET /identity/api/v2/vehicle/{id}/location)", "authorization", ["attack.bola", "attack.access"], "vehicle"),
-    ("BOLA: another user's mechanic report (GET /workshop/api/mechanic/mechanic_report?report_id=)", "authorization", ["attack.bola", "attack.access", "attack.idor"], "mechanic_report"),
-    ("Excessive data exposure: community posts leak other users' email/vehicle IDs", "data exposure", ["attack.api", "attack.exposure", "attack.data"], "community"),
+    ("BOLA: another user's vehicle location (GET /identity/api/v2/vehicle/{id}/location)", "authorization", ["attack.api.bola", "attack.bola", "attack.access"], "vehicle"),
+    ("BOLA: another user's mechanic report (GET /workshop/api/mechanic/mechanic_report?report_id=)", "authorization", ["attack.api.bola", "attack.bola", "attack.access", "attack.idor"], "mechanic_report"),
+    ("Excessive data exposure: community posts leak other users' email/vehicle IDs", "data exposure", ["attack.api.excessive_data", "attack.api.pii", "attack.exposure"], "community"),
     ("BFLA: delete/manage other users' videos via admin API (/identity/api/v2/admin/videos)", "authorization", ["attack.api.admin", "attack.access", "attack.bfla"], "admin"),
     ("Mass assignment: order quantity/status changeable (PUT /workshop/api/shop/orders/{id})", "mass assignment", ["attack.mass", "attack.logic"], "orders"),
     ("Mass assignment: video conversion_params (PUT /identity/api/v2/user/videos/{id})", "mass assignment", ["attack.mass"], "videos"),

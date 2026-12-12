@@ -95,6 +95,17 @@ class H(BaseHTTPRequestHandler):
                     "document.getElementById('out')." + sink + "='Results for '+q;}"
                     "window.addEventListener('hashchange',r);r();</script></body></html>")
             return self.send(200, page, "text/html")
+        CAROL = "11111111-2222-4333-8444-555555555555"
+        if p == "/api/feed":                   # list that leaks other users' emails and their object IDs
+            return self.send(200, json.dumps({"posts": [{"author": {"email": "carol@victim.test", "vehicleid": CAROL}},
+                                                        {"author": {"email": "dave@victim.test", "vehicleid": "99999999-2222-4333-8444-555555555555"}}]}), "application/json")
+        if p == "/api/feed-safe":
+            return self.send(200, json.dumps({"posts": [{"author": {"name": "Carol"}}]}), "application/json")
+        m = re.match(r"^/api/(safe/)?vehicle/([0-9a-f-]{36})/location$", p)
+        if m:
+            if self.bearer() and not m.group(1) and m.group(2) == CAROL:
+                return self.send(200, json.dumps({"location": {"lat": 1, "lng": 2}, "owner": {"email": "carol@victim.test"}}), "application/json")
+            return self.send(404, json.dumps({"error": "not found"}), "application/json")
         if p == "/reset":                      # self-test: fresh voucher and empty cache
             CREDITS["n"] = 1; SAFE_CREDITS["n"] = 1
             with CACHE_LOCK:

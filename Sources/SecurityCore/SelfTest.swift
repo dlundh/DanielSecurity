@@ -276,6 +276,27 @@ public enum SelfTest {
         let blank = BodyTemplate(CapturedRequest(method: "POST", url: base, contentType: "", body: #"{"query":"{ me { id } }","variables":{"email":"a@b.c"}}"#, source: ""))
         out.append(Result(name: "Bodies: GraphQL document is never mutated, only its variables", ok: blank?.fields == ["variables.email"], detail: blank?.fields.joined(separator: ",") ?? "nil"))
 
+        // Cross-user tests from browser-captured URLs: foreign IDs swapped in, other users' emails as the leak signal
+        func fakeJWT(_ email: String) -> String {
+            func b(_ s: String) -> String { Data(s.utf8).base64EncodedString().replacingOccurrences(of: "=", with: "").replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_") }
+            return b(#"{"alg":"HS256"}"#) + "." + b(#"{"sub":"\#(email)"}"#) + ".c2ln"
+        }
+        var xs = ScanSecrets(); xs.userA.token = fakeJWT("alice@me.test"); xs.userB.token = fakeJWT("bob@me.test")
+        var xcfg = Project.Recon(); xcfg.authorized = true; xcfg.level = .testAccounts
+        let ctx5 = ReconContext(domains: ["127.0.0.1"])
+        let mine = "aaaaaaaa-2222-4333-8444-555555555555"
+        for p in ["api/feed", "api/feed-safe", "api/vehicle/\(mine)/location", "api/safe/vehicle/\(mine)/location"] { ctx5.addAPIGET(URL(string: base.absoluteString + "/" + p)!) }
+        let r5 = Reporter(scoper: Scoper([]), decisions: DecisionSet(appRules: [], repoFolders: []))
+        let atk5 = Attacks(reporter: r5, ctx: ctx5, config: xcfg, secrets: xs)
+        await TestAccounts(attacks: atk5).crossUserFromBrowser()
+        let bola5 = r5.findings.filter { $0.checkID == "attack.api.bola" }
+        let exp5 = r5.findings.filter { $0.checkID == "attack.api.excessive_data" }
+        out.append(Result(name: "Cross-user: another user's object via a swapped ID is detected", ok: bola5.contains { $0.resource.contains("/api/vehicle/") },
+                          detail: bola5.map { $0.title }.joined(separator: "; ").isEmpty ? "nothing found" : bola5.map { $0.title }.joined(separator: "; ")))
+        out.append(Result(name: "Cross-user: route that checks ownership has no false positive", ok: !bola5.contains { $0.resource.contains("/safe/") }, detail: ""))
+        out.append(Result(name: "Cross-user: list exposing other users' emails is detected", ok: exp5.contains { $0.resource.hasSuffix("/api/feed") }, detail: exp5.map { $0.title }.joined(separator: "; ")))
+        out.append(Result(name: "Cross-user: list without personal data has no false positive", ok: !exp5.contains { $0.resource.hasSuffix("/api/feed-safe") }, detail: ""))
+
         // DOM XSS in a real browser (WebKit)
         let domHit = await Crawler.probeDOM(URL(string: base.absoluteString + "/dom#/search?q=x")!, param: "q")
         let domSafe = await Crawler.probeDOM(URL(string: base.absoluteString + "/dom-safe#/search?q=x")!, param: "q")

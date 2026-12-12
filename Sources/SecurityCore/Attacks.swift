@@ -712,6 +712,14 @@ struct TestAccounts {
         return s
     }
 
+    static func emails(_ text: String) -> Set<String> {
+        Set(text.allMatches(#"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,120}\.[A-Za-z]{2,12}"#).map { $0.0.lowercased() }
+            .filter { !$0.hasSuffix("@example.invalid") && !$0.contains("noreply") && !$0.contains("no-reply") && !$0.contains("support@") })
+    }
+    static func looksLikeObjectID(_ s: String) -> Bool {
+        s.range(of: #"^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{24})$"#, options: .regularExpression) != nil
+    }
+
     func run() async {
         guard a.secrets.userA.isSet && a.secrets.userB.isSet else {
             a.r.add(Finding("attack.testaccounts.unset", "Cross-user tests skipped: add two test accounts in project settings", .info, .exposure,
@@ -725,6 +733,8 @@ struct TestAccounts {
             return
         }
         a.r.attempt("testaccounts.login", "A, B", .worked, "Both test accounts signed in")
+        let ownIDs = A.ids                                   // from A's own token, before any responses are read
+        let myEmails = TestAccounts.emails(ownIDs.joined(separator: " "))
         // 1. Logged-in user -> AWS credentials (authenticated identity-pool role)
         for f in a.ctx.all(.identityPool).prefix(2) {
             guard let pool = a.ctx.all(.userPool).first?.value, !A.idToken.isEmpty else { break }
@@ -760,6 +770,17 @@ struct TestAccounts {
                 }
             }
         }
+        await crossUser(A: A, B: B, ownIDs: ownIDs, myEmails: myEmails)
+    }
+
+    /// Signs in both test accounts and runs only the cross-user tests (used by the self-test).
+    func crossUserFromBrowser() async {
+        guard let A = await login(a.secrets.userA, label: "A"), let B = await login(a.secrets.userB, label: "B") else { return }
+        await crossUser(A: A, B: B, ownIDs: A.ids, myEmails: TestAccounts.emails(A.ids.joined(separator: " ")), full: false)
+    }
+
+    func crossUser(A A0: Session, B B0: Session, ownIDs: Set<String>, myEmails: Set<String>, full: Bool = true) async {
+        var A = A0, B = B0
         // 3. Cross-user reads on your APIs
         let bases = a.apiBases()
         let paths = a.ctx.locked { Array(a.ctx.paths.keys) } + a.cfg.objectPaths
@@ -776,7 +797,7 @@ struct TestAccounts {
                 guard d < 5, s.ids.count < 40 else { return }
                 if let dict = o as? J {
                     for (k, v) in dict {
-                        if k.range(of: #"(?i)^(id|uuid|sub|userid|user_id|ownerid|owner|username|handle)$|Id$"#, options: .regularExpression) != nil,
+                        if k.range(of: #"(?i)^(id|uuid|sub|userid|user_id|ownerid|owner|username|handle)$|id$"#, options: .regularExpression) != nil,
                            let sv = (v as? String) ?? (v as? NSNumber).map({ "\($0)" }), sv.count >= 3 { s.ids.insert(sv) }
                         walk(v, d + 1)
                     }
@@ -786,6 +807,15 @@ struct TestAccounts {
         }
         var concrete: [URL] = []
         for b in bases { for p in paths where !p.contains("{") && !p.contains("$") && !p.contains(":") { if let u = URL(string: b + p) { concrete.append(u) } } }
+        let browserGETs = a.ctx.locked { a.ctx.apiGETs }                 // what the signed-in app really requested, queries included
+        // Interleave mined routes and browser URLs so neither crowds the other out of the capped lists below
+        var mixed: [URL] = [], seenU = Set<String>()
+        for i in 0..<max(concrete.count, browserGETs.count) {
+            for u in [i < concrete.count ? concrete[i] : nil, i < browserGETs.count ? browserGETs[i] : nil].compactMap({ $0 }) where seenU.insert(u.absoluteString).inserted { mixed.append(u) }
+        }
+        concrete = mixed
+        var foreign = Set<String>()                                     // object IDs seen in A's responses that aren't A's
+        var exposureSeen = Set<String>()
         var adminTried = 0, adminOpen = 0
         defer {
             if adminTried > 0 {
@@ -793,10 +823,23 @@ struct TestAccounts {
                             adminOpen > 0 ? "\(adminOpen) admin route(s) answered an ordinary user" : "All \(adminTried) admin route(s) refused an ordinary user")
             }
         }
-        for u in concrete.prefix(60) {
+        for u in concrete.prefix(120) {
             let ra = await get(u, A), rb = await get(u, B)
             if u.path.lowercased().contains("admin") { adminTried += 1; if ra.status == 200 { adminOpen += 1 } }
-            if ra.status == 200 { harvest(ra.body, into: &A) }
+            if ra.status == 200 {
+                harvest(ra.body, into: &A)
+                var tmp = Session(label: "x"); harvest(ra.body, into: &tmp)
+                foreign.formUnion(tmp.ids.filter { TestAccounts.looksLikeObjectID($0) })
+                // Excessive data exposure: an ordinary user is handed other people's email addresses
+                let others = TestAccounts.emails(ra.text).subtracting(myEmails)
+                if others.count >= 2, exposureSeen.insert(u.path).inserted {
+                    a.attack("attack.api.excessive_data", "\(u.path) gives an ordinary user other people's email addresses", .high, u.absoluteString,
+                             ev: "Signed in as test user A, the response contained \(others.count) email address(es) that aren't A's",
+                             fix: "Return only the fields the screen needs. Build response DTOs explicitly instead of serialising whole user/owner objects (OWASP API3 - excessive data exposure).",
+                             refs: ["https://owasp.org/API-Security/editions/2023/en/0xa3-broken-object-property-level-authorization/"],
+                             path: [PathStep("Log in as test user A", "ordinary account"), PathStep("GET \(u.path)", "other users' emails (and often IDs) in the response")])
+                }
+            }
             if rb.status == 200 { harvest(rb.body, into: &B) }
             if u.path.lowercased().contains("admin"), ra.status == 200 {
                 a.attack("attack.api.admin", "Ordinary user can use admin endpoint \(u.path)", .critical, u.absoluteString,
@@ -816,6 +859,78 @@ struct TestAccounts {
                     for aid in A.ids where p.contains(aid) { for bid in bOnly { candidates.append((b + p.replacingOccurrences(of: aid, with: bid), p)) } }
                 }
             }
+        }
+        // Other people's objects: swap foreign IDs (and small numbers for numeric IDs) into URLs the app really calls
+        foreign.subtract(ownIDs)
+        let idSlot = #"^([0-9]+|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{24}|null|undefined)$"#
+        var swaps: [(String, String)] = []
+        for u in concrete where swaps.count < 120 {
+            let segs = u.path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+            for (i, sgm) in segs.enumerated() where sgm.range(of: idSlot, options: .regularExpression) != nil {
+                let numeric = Int(sgm) != nil || sgm == "null" || sgm == "undefined"
+                let uuidish = sgm.contains("-") || sgm.count == 24
+                let values = (uuidish || sgm == "null" ? foreign.filter { $0.contains("-") || $0.count == 24 }.sorted().prefix(4).map { $0 } : [])
+                    + (numeric ? ["1", "2", "3"] : [])
+                for v in values where v != sgm {
+                    var s2 = segs; s2[i] = v
+                    var c = URLComponents(url: u, resolvingAgainstBaseURL: false); c?.path = s2.joined(separator: "/")
+                    if let nu = c?.url { swaps.append((nu.absoluteString, segs.enumerated().map { $0.offset == i ? "{id}" : $0.element }.joined(separator: "/"))) }
+                }
+            }
+            for item in URLComponents(url: u, resolvingAgainstBaseURL: false)?.queryItems ?? [] where item.name.range(of: #"(?i)id$"#, options: .regularExpression) != nil {
+                let vals = Int(item.value ?? "") != nil || (item.value ?? "").isEmpty ? ["1", "2", "3"] : foreign.sorted().prefix(4).map { $0 }
+                for v in vals where v != item.value {
+                    var c = URLComponents(url: u, resolvingAgainstBaseURL: false)
+                    let items = (c?.queryItems ?? []).map { $0.name == item.name ? URLQueryItem(name: $0.name, value: v) : $0 }
+                    c?.queryItems = items
+                    if let nu = c?.url { swaps.append((nu.absoluteString, u.path + "?\(item.name)={id}")) }
+                }
+            }
+        }
+        // Route templates from JavaScript ("/api/v2/vehicle/{carId}/location"): the service prefix comes from URLs the app
+        // really calls (/identity/api/v2/vehicle/vehicles → /identity), and the slot gets other people's IDs
+        let foreignIDs = foreign.filter { $0.contains("-") || $0.count == 24 }.sorted().prefix(4)
+        for p in paths where p.range(of: #"\{[A-Za-z_]\w*\}"#, options: .regularExpression) != nil && swaps.count < 160 {
+            let segs = p.split(separator: "/").map(String.init)
+            let stem = "/" + segs.prefix(min(3, segs.firstIndex { $0.hasPrefix("{") } ?? segs.count)).joined(separator: "/")
+            var prefixes = Set([""])
+            for g in browserGETs { if let r = g.path.range(of: stem), r.lowerBound > g.path.startIndex { prefixes.insert(String(g.path[..<r.lowerBound])) } }
+            for b in bases { for pre in prefixes {
+                guard let range = p.range(of: #"\{[A-Za-z_]\w*\}"#, options: .regularExpression) else { continue }
+                for v in (foreignIDs.isEmpty ? ["1", "2", "3"] : Array(foreignIDs)) {
+                    swaps.append((b + pre + p.replacingCharacters(in: range, with: v), pre + p))
+                }
+            } }
+        }
+        // Query IDs the JavaScript adds that the browser didn't use ("?report_id=" on /mechanic_report)
+        let minedIDParams = a.ctx.locked { a.ctx.params.values.flatMap { $0 } }.filter { $0.range(of: #"(?i)(_id|Id)$"#, options: .regularExpression) != nil }
+        for u in browserGETs where u.query == nil && swaps.count < 200 {
+            for name in Set(minedIDParams) {
+                let stem = name.replacingOccurrences(of: #"(?i)_?id$"#, with: "", options: .regularExpression).lowercased()
+                guard stem.count >= 3, u.path.lowercased().contains(stem) else { continue }
+                for v in ["1", "2", "3"] {
+                    var c = URLComponents(url: u, resolvingAgainstBaseURL: false); c?.queryItems = [URLQueryItem(name: name, value: v)]
+                    if let nu = c?.url { swaps.append((nu.absoluteString, u.path + "?\(name)={id}")) }
+                }
+            }
+        }
+        var leakedTemplates = Set<String>()
+        func norm(_ t: String) -> String { t.replacingOccurrences(of: #"\{[^}]*\}"#, with: "{id}", options: .regularExpression) }
+        for (urlString, template0) in swaps where !leakedTemplates.contains(norm(template0)) {
+            let template = norm(template0)
+            guard let u = URL(string: urlString), a.budget() else { continue }
+            tested += 1
+            let res = await get(u, A)
+            guard res.status == 200 else { continue }
+            let others = TestAccounts.emails(res.text).subtracting(myEmails)
+            guard !others.isEmpty, (try? JSONSerialization.jsonObject(with: res.body)) != nil else { continue }
+            leakedTemplates.insert(template); leaks += 1
+            a.attack("attack.api.bola", "User A can read other users' data at \(template)", .critical, urlString,
+                     ev: "With A's token, asking for an object that isn't A's returned 200 with another person's data (\(others.count) email address(es) that aren't A's)",
+                     fix: "Check ownership on every object access: load the object, compare its owner to the caller from the verified token, return 404 if they differ (OWASP API1 - BOLA).",
+                     refs: ["https://owasp.org/API-Security/editions/2023/en/0xa1-broken-object-level-authorization/"],
+                     path: [PathStep("Log in as test user A", "ordinary account"), PathStep("Find someone else's ID", "in lists the app shows, or by counting"),
+                            PathStep("GET \(template)", "200 - another user's data returned to A")])
         }
         for (urlString, template) in candidates.prefix(80) {
             guard let u = URL(string: urlString) else { continue }
@@ -849,6 +964,7 @@ struct TestAccounts {
             a.r.add(Finding("attack.api.bola_untested", "Cross-user tests had no object URLs to try", .info, .exposure,
                             fix: "Add your object routes under Test accounts → Object paths, e.g. /users/{id}, /posts/{postId}, /tips/{id}."))
         }
+        guard full else { return }
         await accessMatrix(A: A, B: B, urls: Array(concrete.prefix(80)))
         predictableIDs(A: A, B: B)
         await massAssignment(A: A, urls: Array(concrete.prefix(80)))

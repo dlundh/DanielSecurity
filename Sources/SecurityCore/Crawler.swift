@@ -261,6 +261,7 @@ extension Attacks {
                 if let items = URLComponents(url: u, resolvingAgainstBaseURL: false)?.queryItems, !items.isEmpty {
                     ctx.addParams(ReconContext.origin(of: u) + u.path, items.map { $0.name })
                 }
+                if q.method == "GET", u.path.range(of: #"\.(js|css|png|jpe?g|svg|gif|woff2?|ico|map|webp)$"#, options: .regularExpression) == nil { ctx.addAPIGET(u) }
                 if q.method != "GET" { ctx.addRequest(CapturedRequest(method: q.method, url: u, contentType: q.contentType, body: q.body, source: "browser on \(h)")) }
             }
             for p in result.paramURLs { ctx.addPageURL(p) }
