@@ -14,7 +14,8 @@ enum Headless {
             print("""
             DanielSecurity
               --list                                   list projects
-              --scan <name> [--export fixplan|claude|json|report|scenarios] [--out <file>] [--fail-on critical|high|medium|low]
+              --scan <name> [--attack [realistic|fast]] [--export fixplan|claude|json|report|scenarios|timeline] [--out <file>] [--fail-on …]
+                   --attack: run the active checks without identifying as DanielSecurity (watch your own monitoring)
               --scenarios <name>                       how an attacker gets in, from the latest saved scan (no new scan)
             Env: DANIELSECURITY_BEARER  test-user access token (otherwise the one saved in the app's keychain entry is used)
             """)
@@ -52,11 +53,18 @@ enum Headless {
             let s = reporter.currentStage
             if s != last.stage { last.stage = s; print(String(format: "[%5.1f%%] %@", reporter.progress * 100, s)) }
         }
+        var stealth: Stealth?
+        if let i = args.firstIndex(of: "--attack") {
+            let pace: Stealth.Pacing = (i + 1 < args.count && args[i + 1] == "fast") ? .fast : .realistic
+            stealth = Stealth(pacing: pace)
+            print("Live attack: blending in as \(stealth!.userAgents.count) client types, \(pace.rawValue.lowercased()) pace. Watch your monitoring.")
+        }
         let scanSecrets = secrets
+        let theStealth = stealth
         let sema = DispatchSemaphore(value: 0)
         var report: ScanReport!
         Task.detached {
-            report = await ScanEngine.run(p, reporter: reporter, secrets: scanSecrets)
+            report = await ScanEngine.run(p, reporter: reporter, secrets: scanSecrets, stealth: theStealth)
             sema.signal()
         }
         sema.wait()
@@ -65,6 +73,10 @@ enum Headless {
         print("\n\(p.name): score \(report.score)/100  " + Severity.allCases.map { "\($0.rawValue)=\(c[$0] ?? 0)" }.joined(separator: "  "))
         let sc = Scenarios.build(report, project: p)
         print("Attack scenarios: " + Scenario.Verdict.allCases.map { v in "\(sc.filter { $0.verdict == v }.count) \(v.rawValue.lowercased())" }.joined(separator: ", "))
+        if theStealth != nil {
+            let mine = report.actions.filter { $0.mine }.count
+            print("Live attack: \(report.actions.count) requests sent (\(mine) to your infrastructure). Use --export timeline for the full list.")
+        }
 
         if let kind = value(args, "--export") {
             let text: String = switch kind {
@@ -72,6 +84,11 @@ enum Headless {
             case "report": Exporter.report(project: p.name, report: report)
             case "claude": Exporter.claudePrompt(project: p.name, report: report, findings: report.findings)
             case "scenarios": Exporter.scenarios(sc).joined(separator: "\n")
+            case "timeline":
+                (["time,kind,method,host,path,status,user_agent,yours"] + report.actions.map { a in
+                    let f = ISO8601DateFormatter()
+                    return "\(f.string(from: a.time)),\(a.kind),\(a.method),\(a.host),\(a.path),\(a.status),\"\(a.ua)\",\(a.mine)"
+                }).joined(separator: "\n")
             default: Exporter.fixPlan(project: p.name, report: report, findings: report.findings)
             }
             if let out = value(args, "--out") {

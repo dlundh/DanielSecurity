@@ -39,6 +39,9 @@ struct ProjectDashboard: View {
                 VStack(alignment: .leading, spacing: 14) {
                     header
                     if let ls = live { ScanProgressCard(scan: ls) }
+                    if let ls = live, ls.stealth {
+                        LiveAttackTimeline(scan: ls)
+                    }
                     if all.isEmpty && live == nil {
                         FirstScan(project: project)
                     } else if model.dashboardTab == .surface {
@@ -47,6 +50,9 @@ struct ProjectDashboard: View {
                         ScenariosView(scenarios: live != nil || report == nil ? [] : Scenarios.build(report!, project: project),
                                       scanning: live != nil, hasRecon: report?.surface != nil)
                             .id(report?.id ?? "")
+                        if live == nil, let r = report, !r.actions.isEmpty {
+                            AttackActivityLog(report: r)
+                        }
                     } else {
                         findingsList
                     }
@@ -139,6 +145,15 @@ struct ProjectDashboard: View {
         }
     }
 
+    func launchAttack(_ pacing: Stealth.Pacing) {
+        guard project.recon.enabled && project.recon.authorized else {
+            model.flash("First turn on Attacker's view and tick \"I own these domains…\" in this project's settings.")
+            model.isNewProject = false; model.editing = project
+            return
+        }
+        model.attack(project.id, pacing: pacing)
+    }
+
     func card(_ f: Finding) -> some View {
         FindingCard(finding: f, projectID: project.id, readOnly: model.viewingReportID[project.id] != nil || live != nil,
                     isExpanded: Binding(get: { expanded.contains(f.id) },
@@ -173,8 +188,19 @@ struct ProjectDashboard: View {
             if live != nil {
                 Button { model.stop(project.id) } label: { Label("Stop", systemImage: "stop.fill") }
             } else {
-                Button { model.scan(project.id) } label: { Label("Run Scan", systemImage: "play.fill") }
-                    .help("Run all enabled checks (⌘R)")
+                Menu {
+                    Button { model.scan(project.id) } label: { Label("Run Scan", systemImage: "play.fill") }
+                        .keyboardShortcut("r", modifiers: .command)
+                    Section("Live attack — blends in, no DanielSecurity header") {
+                        Button { launchAttack(.realistic) } label: { Label("Realistic pace (watch your monitoring)", systemImage: "eye") }
+                        Button { launchAttack(.fast) } label: { Label("Fast (loud burst)", systemImage: "bolt") }
+                    }
+                } label: {
+                    Label("Run", systemImage: "play.fill")
+                } primaryAction: {
+                    model.scan(project.id)
+                }
+                .help("Run a normal scan, or a live attack you can watch your own monitoring catch")
             }
         }
     }

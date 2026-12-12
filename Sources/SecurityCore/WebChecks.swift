@@ -23,14 +23,19 @@ final class HTTPClient: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private var trusts: [String: SecTrust] = [:]
     static let ua = "DanielSecurity/1.0 (+self-audit)"
+    let stealth: Stealth?
+    let sink: (@Sendable (AttackAction) -> Void)?
 
-    override init() {
+    init(stealth: Stealth? = nil, sink: (@Sendable (AttackAction) -> Void)? = nil) {
+        self.stealth = stealth
+        self.sink = sink
         super.init()
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 12
         cfg.httpCookieStorage = nil
         cfg.urlCache = nil
-        cfg.httpAdditionalHeaders = ["User-Agent": HTTPClient.ua]
+        // In a normal scan we identify honestly. In a stealth run we blend in and rotate per request.
+        cfg.httpAdditionalHeaders = ["User-Agent": stealth?.ua() ?? HTTPClient.ua]
         session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
     }
 
@@ -52,19 +57,33 @@ final class HTTPClient: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     }
 
     func fetch(_ url: URL, method: String = "GET", headers: [String: String] = [:], timeout: TimeInterval = 12) async -> HTTPResult {
+        if let s = stealth { await s.pace() }
         var req = URLRequest(url: url, timeoutInterval: timeout)
         req.httpMethod = method
+        var ua = HTTPClient.ua
+        if let given = headers["User-Agent"] { ua = given }
+        else if let s = stealth { ua = s.ua(); req.setValue(ua, forHTTPHeaderField: "User-Agent") }
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         do {
             let (data, resp) = try await session.data(for: req)
             let h = (resp as? HTTPURLResponse)?.allHeaderFields.reduce(into: [String: String]()) {
                 $0["\($1.key)".lowercased()] = "\($1.value)"
             } ?? [:]
-            return HTTPResult(status: (resp as? HTTPURLResponse)?.statusCode, headers: h, body: data, error: nil, url: url)
+            let st = (resp as? HTTPURLResponse)?.statusCode
+            record(url, method, ua, st.map(String.init) ?? "err")
+            return HTTPResult(status: st, headers: h, body: data, error: nil, url: url)
         } catch {
+            record(url, method, ua, "err")
             return HTTPResult(status: nil, headers: [:], body: Data(), error: (error as NSError).localizedDescription
                               + " [\((error as NSError).code)]", url: url)
         }
+    }
+
+    private func record(_ url: URL, _ method: String, _ ua: String, _ status: String) {
+        guard let sink else { return }
+        let host = url.host ?? ""
+        sink(AttackAction(kind: "http", method: method, host: host, path: url.path.isEmpty ? "/" : url.path,
+                          ua: ua, status: status, mine: !AttackAction.external(host)))
     }
 }
 
@@ -72,13 +91,14 @@ final class WebScanner: @unchecked Sendable {
     let r: Reporter
     let project: Project.Endpoints
     let bearer: String
-    let http = HTTPClient()
+    let http: HTTPClient
     private var jwtDone = false
 
     init(reporter: Reporter, config: Project.Endpoints, bearer: String) {
         r = reporter
         project = config
         self.bearer = bearer.trimmed
+        http = HTTPClient(stealth: reporter.stealth, sink: reporter.actionSink)
     }
 
     func add(_ id: String, _ title: String, _ sev: Severity, _ res: String = "", ev: String = "", fix: String = "",

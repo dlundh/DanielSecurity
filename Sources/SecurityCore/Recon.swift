@@ -238,7 +238,7 @@ final class Discovery: @unchecked Sendable {
     let cfg: Project.Recon
     let ipaPath: String
     let extraURLs: [String]
-    let http = HTTPClient()
+    let http: HTTPClient
 
     init(reporter: Reporter, ctx: ReconContext, config: Project.Recon, ipaPath: String, extraURLs: [String]) {
         r = reporter
@@ -246,6 +246,7 @@ final class Discovery: @unchecked Sendable {
         cfg = config
         self.ipaPath = ipaPath
         self.extraURLs = extraURLs
+        http = HTTPClient(stealth: reporter.stealth, sink: reporter.actionSink)
     }
 
     func note(_ s: String) { r.note("Recon: " + s) }

@@ -26,7 +26,9 @@ public enum ScanEngine {
                  decisions: DecisionSet(appRules: appRules, repoFolders: project.source.folders))
     }
 
-    public static func run(_ project: Project, reporter r: Reporter, secrets: ScanSecrets = ScanSecrets()) async -> ScanReport {
+    public static func run(_ project: Project, reporter r: Reporter, secrets: ScanSecrets = ScanSecrets(),
+                           stealth: Stealth? = nil) async -> ScanReport {
+        r.stealth = stealth
         let started = Date()
         let id: String = {
             let f = DateFormatter()
@@ -110,6 +112,8 @@ public enum ScanEngine {
                                 findings: r.findings, log: r.log, cancelled: r.cancelled)
         report.surface = surface
         if let lvl = reconLevel { report.recon = ReconRun(level: lvl, attempts: r.attempts) }
+        report.stealth = stealth != nil
+        report.actions = r.actions
         return report
     }
 

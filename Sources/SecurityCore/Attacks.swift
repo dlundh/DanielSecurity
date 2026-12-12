@@ -14,7 +14,7 @@ final class Attacks: @unchecked Sendable {
     let ctx: ReconContext
     let cfg: Project.Recon
     let secrets: ScanSecrets
-    let http = HTTPClient()
+    let http: HTTPClient
     let aws = Shell.which("aws")
     var signupOpen: [String: Bool] = [:]          // pool -> open
     private var requests = 0
@@ -25,6 +25,7 @@ final class Attacks: @unchecked Sendable {
         self.ctx = ctx
         cfg = config
         self.secrets = secrets
+        http = HTTPClient(stealth: reporter.stealth, sink: reporter.actionSink)
     }
 
     func attack(_ id: String, _ title: String, _ sev: Severity, _ res: String, ev: String = "", fix: String = "",
@@ -51,6 +52,8 @@ final class Attacks: @unchecked Sendable {
             a.append("--no-sign-request")
         }
         let res = await Shell.run(aws, a, timeout: 40, env: env)
+        rec("aws", args.first ?? "aws", "\(args.first ?? "aws").\(region ?? "us-east-1").amazonaws.com",
+            "/" + (args.count > 1 ? args[1] : ""), res.status == 0 ? "ok" : "denied", ua: "aws-cli/2 (stolen credentials)")
         if res.status == 0 {
             return ((try? JSONSerialization.jsonObject(with: res.stdout)) as? J ?? [:], "")
         }
@@ -59,6 +62,13 @@ final class Attacks: @unchecked Sendable {
     }
 
     static func region(of id: String) -> String { id.firstMatch(Extract.region) ?? "us-east-1" }
+
+    /// Note one action for the live-attack timeline (only kept during a stealth run).
+    func rec(_ kind: String, _ method: String, _ host: String, _ path: String, _ status: String, ua: String = "") {
+        guard r.stealth != nil else { return }
+        r.record(AttackAction(kind: kind, method: method, host: host, path: path,
+                              ua: ua.isEmpty ? (r.stealth?.ua() ?? "") : ua, status: status, mine: !AttackAction.external(host)))
+    }
 
     func src(_ kind: Found.Kind, _ value: String) -> String {
         ctx.all(kind).first { $0.value == value }?.source ?? "public client code"
@@ -157,7 +167,7 @@ final class Attacks: @unchecked Sendable {
     func cognitoUserPools() async {
         for (pool, client, source) in poolClientPairs() {
             let region = Attacks.region(of: pool)
-            let probeUser = "danielsecurity-probe-\(UUID().uuidString.prefix(8).lowercased())@example.invalid"
+            let probeUser = r.stealth?.probeEmail() ?? "danielsecurity-probe-\(UUID().uuidString.prefix(8).lowercased())@example.invalid"
             let base = [PathStep("Found in", source), PathStep("Pool / client", "\(pool) / \(client)")]
             // Is self sign-up open? The only conclusive probe uses a password that passes the API's 6-character minimum,
             // which would create an (unconfirmable) user if the pool's policy were very weak - so it only runs when
@@ -399,7 +409,7 @@ final class Attacks: @unchecked Sendable {
         let results = Results()
         let forgedOK = Results()
         let adminBlocked = Results(), adminOpen = Results()
-        let forged = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJkYW5pZWxzZWN1cml0eSIsImNvZ25pdG86Z3JvdXBzIjpbImFkbWluIl0sImV4cCI6NDEwMjQ0NDgwMH0."
+        let forged = Stealth.forgedAdminToken(sub: r.stealth?.identity ?? "danielsecurity")
         await forEachConcurrently(Array(requestsList.prefix(260)), limit: 4) { [self] (u, source) in
             guard budget() else { return }
             let res = await http.fetch(u, timeout: 10)
@@ -481,7 +491,8 @@ final class Attacks: @unchecked Sendable {
     func websockets() async {
         for f in ctx.all(.apiEndpoint).filter({ $0.extra["websocket"] != nil }).prefix(4) {
             guard let url = URL(string: f.value) else { continue }
-            let (ok, err) = await Attacks.websocketConnects(url)
+            let (ok, err) = await Attacks.websocketConnects(url, ua: r.stealth?.ua())
+            rec("ws", "CONNECT", url.host ?? "", url.path.isEmpty ? "/" : url.path, ok ? "open" : "refused")
             let base = [PathStep("Found in", f.source), PathStep("WebSocket API", f.value)]
             r.attempt("ws.connect", f.value, ok ? .worked : (err.contains("401") || err.contains("403") || err.lowercased().contains("bad response")) ? .blocked : .inconclusive,
                       ok ? "Connected with no token" : "Connection without a token refused")
@@ -498,13 +509,15 @@ final class Attacks: @unchecked Sendable {
     }
 
     /// Opens a WebSocket and sends one ping. Nothing else is sent.
-    static func websocketConnects(_ url: URL) async -> (Bool, String) {
+    static func websocketConnects(_ url: URL, ua: String? = nil) async -> (Bool, String) {
         final class Once: @unchecked Sendable {
             let lock = NSLock(); var done = false
             func first() -> Bool { lock.lock(); defer { lock.unlock() }; if done { return false }; done = true; return true }
         }
         let once = Once()
-        let task = URLSession.shared.webSocketTask(with: url)
+        var wreq = URLRequest(url: url)
+        if let ua { wreq.setValue(ua, forHTTPHeaderField: "User-Agent") }
+        let task = URLSession.shared.webSocketTask(with: wreq)
         task.resume()
         return await withCheckedContinuation { cont in
             task.sendPing { err in
@@ -552,7 +565,9 @@ final class Attacks: @unchecked Sendable {
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(key, forHTTPHeaderField: "x-api-key")
+        if let ua = r.stealth?.ua() { req.setValue(ua, forHTTPHeaderField: "User-Agent") }
         req.httpBody = try? JSONSerialization.data(withJSONObject: ["query": query])
+        if let h = url.host { rec("http", "POST", h, url.path.isEmpty ? "/graphql" : url.path, "sent") }
         guard let (d, _) = try? await URLSession.shared.data(for: req), let j = (try? JSONSerialization.jsonObject(with: d)) as? J else { return nil }
         return j["data"] as? J
     }
@@ -586,7 +601,9 @@ final class Attacks: @unchecked Sendable {
                 var req = URLRequest(url: URL(string: "https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=\(key)")!, timeoutInterval: 10)
                 req.httpMethod = "POST"
                 req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                if let ua = r.stealth?.ua() { req.setValue(ua, forHTTPHeaderField: "User-Agent") }
                 req.httpBody = Data(#"{"email":"not-an-email","password":"a","returnSecureToken":true}"#.utf8)   // invalid on purpose: never creates a user
+                rec("http", "POST", "identitytoolkit.googleapis.com", "/v1/accounts:signUp", "sent")
                 if let (d, _) = try? await URLSession.shared.data(for: req) {
                     let t = String(decoding: d, as: UTF8.self)
                     if t.contains("INVALID_EMAIL") || t.contains("WEAK_PASSWORD") {

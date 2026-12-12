@@ -6,15 +6,18 @@ import SecurityCore
 @MainActor
 final class LiveScan: ObservableObject {
     let reporter: Reporter
+    let stealth: Bool
     @Published var findings: [Finding] = []
     @Published var log: [String] = []
+    @Published var actions: [AttackAction] = []
     @Published var progress = 0.0
     @Published var stage = "Starting"
     var task: Task<Void, Never>?
     private var poller: Task<Void, Never>?
 
-    init(reporter: Reporter) {
+    init(reporter: Reporter, stealth: Bool = false) {
         self.reporter = reporter
+        self.stealth = stealth
         poller = Task { [weak self] in
             while !Task.isCancelled {
                 self?.refresh()
@@ -26,6 +29,7 @@ final class LiveScan: ObservableObject {
     func refresh() {
         findings = reporter.findings
         log = reporter.log
+        if stealth { actions = reporter.actions }
         progress = reporter.progress
         stage = reporter.currentStage
     }
@@ -113,26 +117,34 @@ final class AppModel: ObservableObject {
 
     // MARK: Scanning
 
-    func scan(_ id: UUID) {
+    func scan(_ id: UUID, stealth: Stealth? = nil) {
         guard let p = project(id), live[id] == nil else { return }
         let reporter = ScanEngine.makeReporter(for: p, appRules: decisions[id] ?? [])
-        let ls = LiveScan(reporter: reporter)
+        let ls = LiveScan(reporter: reporter, stealth: stealth != nil)
         live[id] = ls
         viewingReportID[id] = nil
+        if stealth != nil { dashboardTab = .scenarios }
         let secrets = Keychain.scanSecrets(for: p)
         ls.task = Task.detached(priority: .userInitiated) {
-            let report = await ScanEngine.run(p, reporter: reporter, secrets: secrets)
+            let report = await ScanEngine.run(p, reporter: reporter, secrets: secrets, stealth: stealth)
             await MainActor.run {
                 ls.refresh()
                 ls.stop()
                 Store.shared.saveReport(report)
                 self.reports[id, default: []].insert(report, at: 0)
                 self.live[id] = nil
+                let verb = stealth != nil ? "live attack" : "scan"
                 let open = report.findings.filter { $0.isOpen && ($0.severity == .critical || $0.severity == .high) }.count
-                Notifier.post(title: "\(p.name) scan \(report.cancelled ? "stopped" : "finished")",
-                              body: "Score \(report.score)/100" + (open > 0 ? " · \(open) critical/high" : ""))
+                Notifier.post(title: "\(p.name) \(verb) \(report.cancelled ? "stopped" : "finished")",
+                              body: stealth != nil ? "\(report.actions.count) requests sent" : "Score \(report.score)/100" + (open > 0 ? " · \(open) critical/high" : ""))
             }
         }
+    }
+
+    /// A live attack run: the same read-only checks, but blending in (no DanielSecurity identity) so you
+    /// can watch your own monitoring react. Requires that you've confirmed you own the target.
+    func attack(_ id: UUID, pacing: Stealth.Pacing) {
+        scan(id, stealth: Stealth(pacing: pacing))
     }
 
     func stop(_ id: UUID) { live[id]?.reporter.cancel() }

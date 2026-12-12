@@ -284,3 +284,124 @@ extension Scenario.State {
         }
     }
 }
+
+// MARK: - Live attack timeline
+
+private let actionTime: DateFormatter = {
+    let f = DateFormatter(); f.dateFormat = "HH:mm:ss"; f.locale = Locale(identifier: "en_US_POSIX"); return f
+}()
+
+/// Shown while a live attack runs: every request as it goes out, so you can line it up against
+/// whatever you're watching outside DanielSecurity (CloudWatch, WAF, access logs, GuardDuty…).
+struct LiveAttackTimeline: View {
+    @ObservedObject var scan: LiveScan
+
+    var body: some View {
+        let actions = scan.actions
+        let mine = actions.filter { $0.mine }.count
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "dot.radiowaves.left.and.right").foregroundStyle(Severity.critical.color)
+                Text("Live attack in progress").font(.headline)
+                Spacer()
+                Text("\(mine) requests to your infrastructure").font(.callout).foregroundStyle(.secondary).monospacedDigit()
+            }
+            Text("These requests are going out now, without identifying as DanielSecurity. Watch your own monitoring and see what it catches.")
+                .font(.callout).foregroundStyle(.secondary)
+            VStack(spacing: 0) {
+                ForEach(actions.suffix(80).reversed()) { a in ActionRow(a: a) }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if actions.isEmpty { Text("Warming up…").font(.callout).foregroundStyle(.tertiary).padding(.vertical, 6) }
+        }
+        .padding(16)
+        .background(Severity.critical.color.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Severity.critical.color.opacity(0.25)))
+    }
+}
+
+/// After a run: the full timeline, so you can compare it against what your monitoring flagged.
+struct AttackActivityLog: View {
+    let report: ScanReport
+    @State private var open = ScenariosView.expandAll
+    @State private var copied = false
+
+    var body: some View {
+        let actions = report.actions
+        let mine = actions.filter { $0.mine }
+        let hosts = Dictionary(grouping: mine, by: { $0.host }).mapValues { $0.count }.sorted { $0.value > $1.value }
+        let span = actions.count > 1 ? Int(actions.last!.time.timeIntervalSince(actions.first!.time).rounded()) : 0
+        VStack(alignment: .leading, spacing: 10) {
+            Button { withAnimation { open.toggle() } } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: open ? "chevron.down" : "chevron.right").font(.caption.weight(.bold))
+                    Image(systemName: "list.bullet.rectangle").foregroundStyle(.secondary)
+                    Text("Attack activity").font(.headline)
+                    Text("\(mine.count) requests to your infrastructure" + (span > 0 ? " over \(span)s" : "")).font(.callout).foregroundStyle(.secondary)
+                    Spacer()
+                    if report.stealth { Text("blended in").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        .padding(.horizontal, 7).padding(.vertical, 2).background(Color.primary.opacity(0.07), in: Capsule()) }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if open {
+                Text("What your monitoring should have seen. Compare it with what actually alerted.").font(.callout).foregroundStyle(.secondary)
+                if !hosts.isEmpty {
+                    FlowChips {
+                        ForEach(hosts.prefix(8), id: \.key) { h, n in
+                            Text("\(h) · \(n)").font(.caption.monospacedDigit())
+                                .padding(.horizontal, 8).padding(.vertical, 3)
+                                .background(Color.primary.opacity(0.06), in: Capsule())
+                        }
+                    }
+                }
+                HStack {
+                    Spacer()
+                    Button(copied ? "Copied" : "Copy timeline (CSV)") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(csv(actions), forType: .string)
+                        copied = true
+                    }.controlSize(.small)
+                }
+                VStack(spacing: 0) {
+                    ForEach(actions.suffix(400)) { a in ActionRow(a: a) }
+                }
+            }
+        }
+        .padding(16)
+        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    func csv(_ actions: [AttackAction]) -> String {
+        let f = ISO8601DateFormatter()
+        return (["time,kind,method,host,path,status,user_agent,yours"] + actions.map {
+            "\(f.string(from: $0.time)),\($0.kind),\($0.method),\($0.host),\($0.path),\($0.status),\"\($0.ua)\",\($0.mine)"
+        }).joined(separator: "\n")
+    }
+}
+
+struct ActionRow: View {
+    let a: AttackAction
+    var statusColor: Color {
+        if a.status.hasPrefix("2") || a.status == "ok" || a.status == "open" { return Severity.critical.color }
+        if a.status.hasPrefix("4") || a.status.hasPrefix("5") || a.status == "denied" || a.status == "refused" { return Severity.pass.color }
+        return .secondary
+    }
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(actionTime.string(from: a.time)).font(.system(.caption, design: .monospaced)).foregroundStyle(.tertiary)
+            Text(a.method.uppercased()).font(.system(.caption2, design: .monospaced).weight(.bold))
+                .foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
+            Text(a.host + a.path).font(.system(.caption, design: .monospaced)).lineLimit(1).truncationMode(.middle)
+                .foregroundStyle(a.mine ? .primary : .secondary)
+            Spacer(minLength: 6)
+            if !a.mine { Text("3rd-party").font(.caption2).foregroundStyle(.tertiary) }
+            Text(a.status).font(.system(.caption, design: .monospaced).weight(.semibold)).foregroundStyle(statusColor)
+                .frame(width: 54, alignment: .trailing)
+        }
+        .padding(.vertical, 3)
+        .help("User-Agent: \(a.ua)")
+        .overlay(Divider(), alignment: .bottom)
+    }
+}

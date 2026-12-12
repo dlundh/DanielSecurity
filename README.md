@@ -75,6 +75,19 @@ It also runs **hardening checks** on every discovered site: TLS, headers, cookie
 | **Dependencies** | Live CVE and malicious-package lookup on OSV.dev for SwiftPM, npm, yarn, pip, Pipfile, NuGet, RubyGems and Composer |
 | **Deep scan** (optional) | Prowler (500+ AWS checks), Nuclei (CVE templates updated daily) and Trivy (infrastructure code and secrets), if installed: `brew install prowler nuclei trivy` |
 
+## Live attack mode (test your monitoring)
+
+The **Run ▾ → Live attack** menu (or `--attack` on the CLI) runs the same read-only checks, but **without identifying as DanielSecurity**, so you can watch your own monitoring — CloudWatch, GuardDuty, a WAF, access logs — and see what it catches while you try to react.
+
+- **Blends in:** no `DanielSecurity` User-Agent. Each request uses an ordinary, rotating client string (desktop and mobile browsers, an app networking stack). The probe email and the forged `alg=none` token use a random handle instead of anything that says "DanielSecurity". Calls made with guest/stolen AWS credentials go through the AWS CLI, exactly as a real attacker's would.
+- **Realistic pace** spreads requests out and unevenly, so it looks like a careful attacker and gives you time to respond; **Fast** is a loud burst.
+- **A live timeline** shows every request as it goes out — time, method, host, path, response — so you can line it up against what your monitoring shows. It's saved with the scan (**Attack activity**, exportable as CSV) so you can compare afterward what you sent against what actually alerted.
+- Still **read-only and safe**: it changes only how requests look and how fast they go, never what is sent. Requires that you've ticked "I own these domains…" first.
+
+```bash
+$APP --scan MyApp --attack realistic --export timeline --out timeline.csv
+```
+
 ## Shared AWS accounts
 
 If one AWS account runs several projects, list each project's resource patterns in its settings, for example `myapp*` and `stack=MyApp*`. Patterns are matched against resource names and the owning CloudFormation / CDK / SAM / SST stack. Findings are then labelled as one of three:

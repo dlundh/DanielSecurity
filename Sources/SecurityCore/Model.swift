@@ -166,6 +166,8 @@ public struct ScanReport: Codable, Identifiable, Sendable {
     public var cancelled = false
     public var surface: Surface?
     public var recon: ReconRun?
+    public var stealth = false                 // this run blended in (no DanielSecurity identity)
+    public var actions: [AttackAction] = []    // live-attack timeline: every request made
 
     public var score: Int { Scoring.score(findings) }
 

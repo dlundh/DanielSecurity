@@ -128,6 +128,9 @@ public final class Reporter: @unchecked Sendable {
     private var _findings: [Finding] = []
     private var _log: [String] = []
     private var _attempts: [Attempt] = []
+    private var _actions: [AttackAction] = []
+    /// Set before the modules run. Non-nil means this is a stealth / live-attack run.
+    public var stealth: Stealth?
     private var _progress = 0.0
     private var _stage = "Starting"
     private var seen = Set<String>()
@@ -158,6 +161,18 @@ public final class Reporter: @unchecked Sendable {
         lock.lock(); _attempts.append(Attempt(area, target, outcome, detail)); lock.unlock()
     }
     public var attempts: [Attempt] { lock.lock(); defer { lock.unlock() }; return _attempts }
+
+    /// Record one request for the live-attack timeline (only kept during a stealth run).
+    public func record(_ a: AttackAction) {
+        lock.lock(); _actions.append(a); if _actions.count > 4000 { _actions.removeFirst(_actions.count - 4000) }; lock.unlock()
+        onChange?()
+    }
+    public var actions: [AttackAction] { lock.lock(); defer { lock.unlock() }; return _actions }
+    /// A sink HTTPClient can call from any thread, used only when this is a stealth run.
+    public var actionSink: (@Sendable (AttackAction) -> Void)? {
+        guard stealth != nil else { return nil }
+        return { [weak self] a in self?.record(a) }
+    }
 
     public func note(_ msg: String) {
         let ts = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
