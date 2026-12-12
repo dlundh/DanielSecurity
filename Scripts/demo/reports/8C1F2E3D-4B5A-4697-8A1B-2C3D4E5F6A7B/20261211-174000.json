@@ -1,0 +1,44 @@
+{
+ "id": "20261211-174000",
+ "projectID": "8C1F2E3D-4B5A-4697-8A1B-2C3D4E5F6A7B",
+ "projectName": "acme-tours.example",
+ "started": "2026-12-11T17:40:00Z",
+ "finished": "2026-12-11T17:41:34Z",
+ "findings": [
+  {
+   "checkID": "web.header.csp",
+   "title": "HTML page has no Content-Security-Policy",
+   "severity": "medium",
+   "category": "Endpoints",
+   "resource": "acme-tours.example",
+   "evidence": "",
+   "remediation": "",
+   "refs": [],
+   "scope": "project"
+  },
+  {
+   "checkID": "web.outdated_lib",
+   "title": "Outdated jQuery 3.4.1 loaded by the page",
+   "severity": "medium",
+   "category": "Endpoints",
+   "resource": "acme-tours.example",
+   "evidence": "CVE-2020-11022/11023 (XSS in htmlPrefilter)",
+   "remediation": "",
+   "refs": [],
+   "scope": "project"
+  },
+  {
+   "checkID": "dns.dmarc.missing",
+   "title": "No DMARC record (domain can be spoofed in email)",
+   "severity": "medium",
+   "category": "DNS",
+   "resource": "acme-tours.example",
+   "evidence": "",
+   "remediation": "",
+   "refs": [],
+   "scope": "project"
+  }
+ ],
+ "log": [],
+ "cancelled": false
+}

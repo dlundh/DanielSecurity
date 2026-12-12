@@ -1,0 +1,22 @@
+{
+ "id": "20261211-161200",
+ "projectID": "2D4E6F80-91A2-4B3C-8D4E-5F60718293A4",
+ "projectName": "Billing API",
+ "started": "2026-12-11T16:12:00Z",
+ "finished": "2026-12-11T16:13:34Z",
+ "findings": [
+  {
+   "checkID": "web.cors.reflect_creds",
+   "title": "CORS reflects any Origin WITH credentials",
+   "severity": "high",
+   "category": "Endpoints",
+   "resource": "https://billing.example/v2/invoices",
+   "evidence": "",
+   "remediation": "",
+   "refs": [],
+   "scope": "project"
+  }
+ ],
+ "log": [],
+ "cancelled": false
+}

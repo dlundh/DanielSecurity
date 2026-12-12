@@ -1,0 +1,121 @@
+[
+ {
+  "id": "5B3C8E2A-1F4D-4C7B-9E21-6A0D3F8B2C11",
+  "name": "WeatherNow",
+  "kind": "iOS app",
+  "aws": {
+   "enabled": true,
+   "profile": "",
+   "regions": [
+    "us-east-1"
+   ],
+   "scopePatterns": [
+    "weathernow*",
+    "stack=WeatherNow*"
+   ]
+  },
+  "endpoints": {
+   "enabled": true,
+   "baseURLs": [
+    "https://api.weathernow.example"
+   ],
+   "authPaths": [
+    "/v1/me"
+   ],
+   "publicPaths": [],
+   "rateLimitProbe": false,
+   "dnsChecks": true
+  },
+  "mobile": {
+   "enabled": true,
+   "ipaPath": "~/Builds/WeatherNow.ipa"
+  },
+  "source": {
+   "enabled": true,
+   "folders": [
+    "~/Code/weathernow-ios",
+    "~/Code/weathernow-backend"
+   ],
+   "dependencyCVEs": true
+  },
+  "deep": {
+   "prowler": false,
+   "nuclei": false,
+   "trivy": false
+  }
+ },
+ {
+  "id": "8C1F2E3D-4B5A-4697-8A1B-2C3D4E5F6A7B",
+  "name": "acme-tours.example",
+  "kind": "Website",
+  "aws": {
+   "enabled": false,
+   "profile": "",
+   "regions": [
+    "us-east-1"
+   ],
+   "scopePatterns": []
+  },
+  "endpoints": {
+   "enabled": true,
+   "baseURLs": [
+    "https://acme-tours.example"
+   ],
+   "authPaths": [],
+   "publicPaths": [],
+   "rateLimitProbe": false,
+   "dnsChecks": true
+  },
+  "mobile": {
+   "enabled": false,
+   "ipaPath": ""
+  },
+  "source": {
+   "enabled": false,
+   "folders": [],
+   "dependencyCVEs": true
+  },
+  "deep": {
+   "prowler": false,
+   "nuclei": false,
+   "trivy": false
+  }
+ },
+ {
+  "id": "2D4E6F80-91A2-4B3C-8D4E-5F60718293A4",
+  "name": "Billing API",
+  "kind": "API / backend",
+  "aws": {
+   "enabled": true,
+   "profile": "",
+   "regions": [
+    "us-east-1"
+   ],
+   "scopePatterns": []
+  },
+  "endpoints": {
+   "enabled": true,
+   "baseURLs": [
+    "https://billing.example"
+   ],
+   "authPaths": [],
+   "publicPaths": [],
+   "rateLimitProbe": false,
+   "dnsChecks": true
+  },
+  "mobile": {
+   "enabled": false,
+   "ipaPath": ""
+  },
+  "source": {
+   "enabled": false,
+   "folders": [],
+   "dependencyCVEs": true
+  },
+  "deep": {
+   "prowler": false,
+   "nuclei": false,
+   "trivy": false
+  }
+ }
+]

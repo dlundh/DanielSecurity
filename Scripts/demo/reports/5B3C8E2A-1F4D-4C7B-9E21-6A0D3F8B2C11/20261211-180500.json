@@ -1,0 +1,231 @@
+{
+ "id": "20261211-180500",
+ "projectID": "5B3C8E2A-1F4D-4C7B-9E21-6A0D3F8B2C11",
+ "projectName": "WeatherNow",
+ "started": "2026-12-11T18:05:00Z",
+ "finished": "2026-12-11T18:06:34Z",
+ "findings": [
+  {
+   "checkID": "web.auth.alg_none",
+   "title": "Endpoint ACCEPTS an unsigned JWT (alg=none)",
+   "severity": "critical",
+   "category": "Endpoints",
+   "resource": "https://api.weathernow.example/v1/me",
+   "evidence": "HTTP 200",
+   "remediation": "JWT verification is broken. Verify the signature against the issuer's JWKS, pin the algorithm, and check iss/aud/exp/token_use (e.g. aws-jwt-verify, jose).",
+   "refs": [
+    "https://github.com/awslabs/aws-jwt-verify"
+   ],
+   "scope": "project"
+  },
+  {
+   "checkID": "ios.secret",
+   "title": "Stripe live secret key found",
+   "severity": "critical",
+   "category": "iOS",
+   "resource": "binary:WeatherNow",
+   "evidence": "sk_live_\u20269QkX",
+   "remediation": "Revoke/rotate this credential NOW, then move it server-side (Secrets Manager / SSM) - anything in an app binary, a website bundle or a git repo should be treated as public.",
+   "refs": [],
+   "scope": "project"
+  },
+  {
+   "checkID": "aws.lambda.runtime",
+   "title": "Lambda uses deprecated runtime nodejs18.x (no security patches since 2025-09-01)",
+   "severity": "high",
+   "category": "AWS",
+   "resource": "us-east-1 \u00b7 weathernow-push-sender \u00b7 stack=WeatherNowStack",
+   "evidence": "",
+   "remediation": "Upgrade the runtime in the stack that owns this function (nodejs24.x / python3.13+), then redeploy. A live change gets reverted on the next deploy.",
+   "refs": [],
+   "scope": "project"
+  },
+  {
+   "checkID": "aws.s3.public_policy",
+   "title": "S3 bucket policy makes the bucket PUBLIC",
+   "severity": "high",
+   "category": "AWS",
+   "resource": "weathernow-radar-tiles \u00b7 stack=WeatherNowStack",
+   "evidence": "Already a CloudFront origin (E2ABCDEF123456) - clients may still use direct S3 URLs.",
+   "remediation": "Serve it through CloudFront with Origin Access Control and make the bucket private. CHECK FIRST whether shipped app versions load objects straight from s3.amazonaws.com URLs; if they do, roll out in stages.",
+   "refs": [],
+   "scope": "project"
+  },
+  {
+   "checkID": "ios.ats.domain",
+   "title": "ATS allows cleartext HTTP to legacy-feed.weathernow.example",
+   "severity": "medium",
+   "category": "iOS",
+   "resource": "com.example.weathernow 3.2.0",
+   "evidence": "",
+   "remediation": "Move that host to HTTPS and drop the exception.",
+   "refs": [],
+   "scope": "project"
+  },
+  {
+   "checkID": "aws.apigw.v2_no_auth",
+   "title": "6 HTTP/WebSocket API route(s) without an authorizer",
+   "severity": "medium",
+   "category": "AWS",
+   "resource": "us-east-1 \u00b7 WeatherNowAPI (a1b2c3d4e5, HTTP)",
+   "evidence": "GET /v1/alerts, GET /v1/forecast, POST /v1/devices, \u2026",
+   "remediation": "Attach a JWT (Cognito) authorizer or confirm the backend authenticates each route. Routes that are public on purpose should be marked 'Accepted' with the reason.",
+   "refs": [],
+   "scope": "project"
+  },
+  {
+   "checkID": "aws.cognito.mfa",
+   "title": "Cognito user pool MFA is OFF",
+   "severity": "medium",
+   "category": "AWS",
+   "resource": "us-east-1 \u00b7 WeatherNowUsers (us-east-1_Ab12Cd34E)",
+   "evidence": "",
+   "remediation": "Set MFA to OPTIONAL at minimum (offer TOTP or passkeys).",
+   "refs": [],
+   "scope": "project"
+  },
+  {
+   "checkID": "deps.vuln",
+   "title": "axios@1.6.0 has 2 known vulnerabilities",
+   "severity": "medium",
+   "category": "Dependencies",
+   "resource": "npm \u00b7 weathernow-backend/package-lock.json",
+   "evidence": "GHSA-jr5f-v2jv-69x6: SSRF and credential leakage via absolute URL",
+   "remediation": "Upgrade to 1.8.2 or later.",
+   "refs": [
+    "https://osv.dev/vulnerability/GHSA-jr5f-v2jv-69x6"
+   ],
+   "scope": "project"
+  },
+  {
+   "checkID": "src.smell",
+   "title": "Sensitive value stored in UserDefaults (plain plist)",
+   "severity": "medium",
+   "category": "Source",
+   "resource": "2 location(s) in weathernow-ios",
+   "evidence": "WeatherNow/Auth/SessionStore.swift:41\nWeatherNow/Auth/SessionStore.swift:58",
+   "remediation": "Review and fix each listed location (MASVS-STORAGE-1).",
+   "refs": [],
+   "scope": "project"
+  },
+  {
+   "checkID": "web.header.hsts",
+   "title": "Missing Strict-Transport-Security header",
+   "severity": "medium",
+   "category": "Endpoints",
+   "resource": "api.weathernow.example",
+   "evidence": "",
+   "remediation": "Add `Strict-Transport-Security: max-age=63072000; includeSubDomains; preload`.",
+   "refs": [],
+   "scope": "project"
+  },
+  {
+   "checkID": "aws.guardduty",
+   "title": "GuardDuty not enabled",
+   "severity": "medium",
+   "category": "AWS",
+   "resource": "us-east-1",
+   "evidence": "",
+   "remediation": "Enable GuardDuty.",
+   "refs": [],
+   "scope": "account"
+  },
+  {
+   "checkID": "dns.dmarc.none",
+   "title": "DMARC policy is p=none (monitoring only)",
+   "severity": "low",
+   "category": "DNS",
+   "resource": "weathernow.example",
+   "evidence": "v=DMARC1; p=none",
+   "remediation": "Once reports look clean, move to p=quarantine, then p=reject.",
+   "refs": [],
+   "scope": "project"
+  },
+  {
+   "checkID": "aws.dynamodb.deletion",
+   "title": "DynamoDB deletion protection off",
+   "severity": "low",
+   "category": "AWS",
+   "resource": "us-east-1 \u00b7 weathernow-users \u00b7 stack=WeatherNowStack",
+   "evidence": "",
+   "remediation": "Enable deletion protection on production tables.",
+   "refs": [],
+   "scope": "project"
+  },
+  {
+   "checkID": "ios.privacy_manifest",
+   "title": "No PrivacyInfo.xcprivacy privacy manifest",
+   "severity": "low",
+   "category": "iOS",
+   "resource": "WeatherNow.app",
+   "evidence": "",
+   "remediation": "Apple requires a privacy manifest declaring required-reason APIs and tracking domains.",
+   "refs": [],
+   "scope": "project"
+  },
+  {
+   "checkID": "aws.apigw.v2_no_auth",
+   "title": "2 HTTP/WebSocket API route(s) without an authorizer",
+   "severity": "medium",
+   "category": "AWS",
+   "resource": "us-east-1 \u00b7 WeatherNowWebhooks (f6g7h8i9j0, HTTP)",
+   "evidence": "POST /webhooks/stripe, GET /status",
+   "remediation": "Attach a JWT authorizer or confirm the backend authenticates each route.",
+   "refs": [],
+   "scope": "project",
+   "decision": {
+    "kind": "accepted",
+    "reason": "Stripe webhook is verified by signature; /status is a public health check",
+    "by": "agent",
+    "date": "2026-12-10",
+    "source": "~/Code/weathernow-backend/.danielsecurity/suppressions.json"
+   }
+  },
+  {
+   "checkID": "aws.lambda.runtime",
+   "title": "Lambda uses deprecated runtime nodejs20.x",
+   "severity": "high",
+   "category": "AWS",
+   "resource": "us-east-1 \u00b7 cms-prod-RefundFn \u00b7 stack=cms-prod",
+   "evidence": "",
+   "remediation": "",
+   "refs": [],
+   "scope": "other"
+  },
+  {
+   "checkID": "aws.ec2.sg_unused_open",
+   "title": "Unused security group allows SSH (22) from the internet",
+   "severity": "low",
+   "category": "AWS",
+   "resource": "us-east-1 \u00b7 sg-0abc (launch-wizard-1) \u00b7 unattached",
+   "evidence": "",
+   "remediation": "",
+   "refs": [],
+   "scope": "other"
+  },
+  {
+   "checkID": "web.tls.valid",
+   "title": "Valid TLS certificate (74 days left)",
+   "severity": "pass",
+   "category": "Endpoints",
+   "resource": "api.weathernow.example",
+   "evidence": "",
+   "remediation": "",
+   "refs": [],
+   "scope": "project"
+  },
+  {
+   "checkID": "aws.iam.root_mfa",
+   "title": "Root account MFA enabled",
+   "severity": "pass",
+   "category": "AWS",
+   "resource": "root",
+   "evidence": "",
+   "remediation": "",
+   "refs": [],
+   "scope": "account"
+  }
+ ],
+ "log": [],
+ "cancelled": false
+}

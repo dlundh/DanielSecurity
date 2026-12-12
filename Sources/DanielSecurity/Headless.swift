@@ -1,0 +1,71 @@
+import Foundation
+import SecurityCore
+
+enum Headless {
+    static func value(_ args: [String], _ flag: String) -> String? {
+        guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }
+        return args[i + 1]
+    }
+
+    static func main(_ args: [String]) {
+        let store = Store.shared
+        let projects = store.loadProjects()
+        if args.contains("--help") {
+            print("""
+            DanielSecurity
+              --list                                   list projects
+              --scan <name> [--export fixplan|claude|json|report] [--out <file>] [--fail-on critical|high|medium|low]
+            Env: DANIELSECURITY_BEARER  test-user access token (otherwise the one saved in the app's keychain entry is used)
+            """)
+            exit(0)
+        }
+        if args.contains("--list") {
+            for p in projects {
+                let last = store.reports(for: p.id, limit: 1).first
+                print("\(p.name)\t\(p.kind.rawValue)\t\(p.enabledModules.joined(separator: ", "))\t\(last.map { "score \($0.score)" } ?? "never scanned")")
+            }
+            exit(0)
+        }
+        guard let name = value(args, "--scan"),
+              let p = projects.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame || $0.id.uuidString == name }) else {
+            FileHandle.standardError.write(Data("Project not found. Use --list.\n".utf8))
+            exit(2)
+        }
+        let bearer = ProcessInfo.processInfo.environment["DANIELSECURITY_BEARER"] ?? Keychain.load(p.id) ?? ""
+        let reporter = ScanEngine.makeReporter(for: p, appRules: store.loadDecisions(p.id))
+        final class Last: @unchecked Sendable { var stage = "" }
+        let last = Last()
+        reporter.onChange = {
+            let s = reporter.currentStage
+            if s != last.stage { last.stage = s; print(String(format: "[%5.1f%%] %@", reporter.progress * 100, s)) }
+        }
+        let sema = DispatchSemaphore(value: 0)
+        var report: ScanReport!
+        Task.detached {
+            report = await ScanEngine.run(p, reporter: reporter, bearer: bearer)
+            sema.signal()
+        }
+        sema.wait()
+        store.saveReport(report)
+        let c = report.counts()
+        print("\n\(p.name): score \(report.score)/100  " + Severity.allCases.map { "\($0.rawValue)=\(c[$0] ?? 0)" }.joined(separator: "  "))
+
+        if let kind = value(args, "--export") {
+            let text: String = switch kind {
+            case "json": Exporter.json(project: p.name, report: report, findings: report.findings)
+            case "report": Exporter.report(project: p.name, report: report)
+            case "claude": Exporter.claudePrompt(project: p.name, report: report, findings: report.findings)
+            default: Exporter.fixPlan(project: p.name, report: report, findings: report.findings)
+            }
+            if let out = value(args, "--out") {
+                try? text.write(toFile: (out as NSString).expandingTildeInPath, atomically: true, encoding: .utf8)
+                print("Wrote \(out)")
+            } else {
+                print(text)
+            }
+        }
+        let failOn = Severity(rawValue: value(args, "--fail-on") ?? "high") ?? .high
+        let failing = report.findings.contains { $0.isOpen && $0.severity <= failOn && $0.severity.isActionable }
+        exit(failing ? 1 : 0)
+    }
+}
