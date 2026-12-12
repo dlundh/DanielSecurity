@@ -24,6 +24,7 @@ final class IAMPrincipal {
     var attachedCustomerPolicies: [String] = []      // ARNs of customer-managed policies attached (incl. via groups)
     var instanceProfile = false
     var tags: [String: String] = [:]
+    var lastUsed = ""                                // RoleLastUsed.LastUsedDate
     init(arn: String, name: String, kind: String) { self.arn = arn; self.name = name; self.kind = kind }
 }
 
@@ -126,6 +127,25 @@ extension AWSScanner {
                           path: steps))
             if reported >= 12 { break }
         }
+        let df = ISO8601DateFormatter()
+        for (role, accts) in an.externalTrust {
+            let stack = role.tags["aws:cloudformation:stack-name"].map { " · stack=\($0)" } ?? ""
+            if isOther("role/\(role.name)\(stack)") { continue }
+            let last = df.date(from: role.lastUsed).map { Int(Date().timeIntervalSince($0) / 86400) }
+            r.add(Finding("aws.trust.external", "Another AWS account can assume role \(role.name)", last == nil || last! > 90 ? .medium : .low, .accounts,
+                          resource: "role/\(role.name)\(stack)",
+                          evidence: "Trusted accounts: \(accts.joined(separator: ", ")) · last used: \(last.map { "\($0) days ago" } ?? "never")",
+                          fix: "Confirm you still use this vendor. Remove the trust if not; otherwise require an ExternalId and scope the role's permissions to what the vendor needs. A vendor breach becomes your breach through roles like this.",
+                          path: [PathStep("The vendor's AWS account is breached", accts.first ?? ""), PathStep("Assume \(role.name)", "act inside your account")]))
+        }
+        for (role, who) in an.aiInvoke {
+            r.add(Finding("aws.ai.invoke", "\(who.prefix(1).uppercased() + who.dropFirst()) can run Bedrock AI models on your bill", .high, .attack,
+                          resource: "role/\(role.name)",
+                          evidence: "Role \(role.name) allows bedrock:InvokeModel",
+                          fix: "Remove bedrock:InvokeModel from app-facing roles and call models from your backend, behind auth and per-user rate limits. Stolen or guest credentials with model access are resold for 'LLMjacking' and can run up thousands of dollars a day.",
+                          refs: ["https://www.sysdig.com/blog/llmjacking-stolen-cloud-credentials-used-in-new-ai-attack"],
+                          path: [PathStep("Get credentials as", who), PathStep("Call bedrock:InvokeModel", "you pay for every token")]))
+        }
         if reported == 0 {
             r.add(Finding("aws.privesc.none", "No path to AWS admin from any foothold", .pass, .attack,
                           resource: "account \(account)",
@@ -142,6 +162,8 @@ struct IAMAnalysis {
     var edgeCount = 0
     var entryCount = 0
     var paths: [(principal: IAMPrincipal, who: String, severity: Severity, hops: [(String, IAMEdge)])] = []
+    var externalTrust: [(role: IAMPrincipal, accounts: [String])] = []
+    var aiInvoke: [(role: IAMPrincipal, who: String)] = []
 
     static func analyze(details: J, policyDocs: [String: Any], fnRoles: [(String, String)]) -> IAMAnalysis {
         var out = IAMAnalysis()
@@ -172,6 +194,7 @@ struct IAMAnalysis {
             p.attachedCustomerPolicies = rl.a("AttachedManagedPolicies").map { $0.s("PolicyArn") }.filter { !$0.contains(":aws:policy/") }
             p.trust = ((IAMEval.doc(rl["AssumeRolePolicyDocument"])?["Statement"]) as? [J]) ?? []
             p.instanceProfile = !rl.a("InstanceProfileList").isEmpty
+            p.lastUsed = rl.d("RoleLastUsed").s("LastUsedDate")
             p.tags = tags(rl)
             nodes[p.arn] = p
         }
@@ -298,6 +321,16 @@ struct IAMAnalysis {
         }
         out.account = account
         out.nodes = nodes
+        // Vendors / other AWS accounts that can assume your roles
+        for rl in roles {
+            let accts = rl.trust.filter { $0.s("Effect") == "Allow" }.flatMap { IAMEval.list(($0["Principal"] as? J)?["AWS"]) }
+                .compactMap { $0.firstMatch(#"\d{12}"#) }.filter { $0 != account }
+            if !accts.isEmpty { out.externalTrust.append((rl, Array(Set(accts)).sorted())) }
+        }
+        // App-facing footholds that can run paid AI models
+        for (p, who, _) in entries where IAMEval.allows(p, "bedrock:InvokeModel", "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude").0 {
+            out.aiInvoke.append((p, who))
+        }
         out.edgeCount = edges.values.reduce(0) { $0 + $1.count }
         out.entryCount = entries.count
         for (p, who, sev) in entries.sorted(by: { $0.2 < $1.2 }) {

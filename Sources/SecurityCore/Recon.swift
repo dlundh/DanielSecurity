@@ -28,6 +28,7 @@ final class ReconContext: @unchecked Sendable {
     private(set) var found: [Found] = []
     private(set) var paths: [String: String] = [:]     // API path -> where seen
     private(set) var params: [String: Set<String>] = [:]  // path or absolute URL (no query) -> query parameter names seen
+    private(set) var versions: [String: SoftwareVersion] = [:]  // "product|host" -> detected version
     let domains: [String]
 
     init(domains: [String]) { self.domains = domains.map { $0.lowercased() } }
@@ -65,6 +66,11 @@ final class ReconContext: @unchecked Sendable {
     }
 
     func addPath(_ p: String, source: String) { locked { if paths[p] == nil && paths.count < 150 { paths[p] = source } } }
+    func addVersion(_ product: String, _ version: String, host: String, source: String) {
+        let v = version.trimmingCharacters(in: CharacterSet(charactersIn: " .;,"))
+        guard v.range(of: #"^\d+(\.\d+){0,3}"#, options: .regularExpression) != nil else { return }
+        locked { versions["\(product)|\(host)"] = SoftwareVersion(product: product, version: v, host: host, source: source) }
+    }
     func addParams(_ key: String, _ names: [String]) {
         let clean = names.filter { $0.range(of: #"^[A-Za-z_][A-Za-z0-9_\-\[\].]{0,40}$"#, options: .regularExpression) != nil }
         guard !clean.isEmpty else { return }
@@ -334,6 +340,8 @@ final class Discovery: @unchecked Sendable {
         await resolveAll(ranges)
         await probeAll()
         hostFindings()
+        r.stage("Attacker's view · matching software versions to known exploits", p0 + span * 0.92)
+        await Versions.checkAdvisories(ctx: ctx, reporter: r)
         var looked: [String] = []
         if cfg.javascript { looked.append("website JavaScript") }
         if cfg.appBuild && !ipaPath.trimmed.isEmpty { looked.append("the app build") }
@@ -406,6 +414,7 @@ final class Discovery: @unchecked Sendable {
                 let loginTitle = h.title.range(of: #"(?i)\b(log ?in|sign ?in|webmail|roundcube|horde|outlook web|plesk|cpanel|wp-login)\b"#, options: .regularExpression) != nil
                 h.login = pw || loginTitle || ["webmail", "login", "signin", "auth", "sso", "portal", "admin", "cpanel", "plesk"].contains(first)
                 for s in Fingerprint.services(headers: res.headers, body: res.text) where !h.services.contains(s) && s != h.provider { h.services.append(s) }
+                for (product, version, source) in Versions.fromResponse(headers: res.headers, body: res.text) { ctx.addVersion(product, version, host: name, source: source) }
                 if h.services.contains("Cloudflare proxy") { h.services.removeAll { $0 == "Cloudflare" } }
             }
         }
@@ -434,6 +443,7 @@ final class Discovery: @unchecked Sendable {
                 let js = await http.fetch(u, timeout: 15)
                 guard js.status == 200, js.body.count < 6_000_000 else { continue }
                 Extract.run(js.text, source: "\(u.lastPathComponent) on \(host)", into: ctx)
+                for (product, version) in Versions.fromBundle(js.text) { ctx.addVersion(product, version, host: host, source: "\(u.lastPathComponent) on \(host)") }
                 if mapsExposed.count < 3, var c = URLComponents(url: u, resolvingAgainstBaseURL: false) {
                     c.query = nil
                     c.path += ".map"

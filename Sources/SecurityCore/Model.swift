@@ -47,6 +47,8 @@ public enum FindingCategory: String, Codable, CaseIterable, Sendable {
     case mobile = "iOS"
     case source = "Source"
     case dependencies = "Dependencies"
+    case supplyChain = "Supply chain"
+    case accounts = "Accounts"
 }
 
 // MARK: - Finding

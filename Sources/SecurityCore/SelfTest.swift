@@ -13,6 +13,8 @@ public enum SelfTest {
         out += iamTests()
         out += jwtTests()
         out.append(compatTest())
+        out += versionTests()
+        out += workflowTests()
         if let server, let base = URL(string: server) { out += await injectionTests(base) }
         return out
     }
@@ -77,6 +79,68 @@ public enum SelfTest {
         return out
     }
 
+    // MARK: version fingerprints
+
+    static func versionTests() -> [Result] {
+        let resp = Versions.fromResponse(headers: ["server": "Microsoft-IIS/10.0", "x-powered-by": "PHP/7.4.33"],
+                                         body: #"<meta name="generator" content="WordPress 6.4.2" />"#)
+        let bundle = Versions.fromBundle(#"var a=1;window.next={version:"15.2.3",appDir:!0};x={reconcilerVersion:"19.1.0"}"#)
+        let got = (resp.map { "\($0.0) \($0.1)" } + bundle.map { "\($0.0) \($0.1)" }).sorted()
+        let want = ["IIS 10.0", "Next.js 15.2.3", "PHP 7.4.33", "React 19.1.0", "WordPress 6.4.2"]
+        return [Result(name: "Versions: fingerprints from headers, generator tag and bundles", ok: got == want, detail: got.joined(separator: ", ")),
+                Result(name: "Versions: comparison (15.2.3 < 15.10.0, 16.0 > 15.99)", ok: Versions.less("15.2.3", "15.10.0") && !Versions.less("16.0", "15.99"), detail: "")]
+    }
+
+    // MARK: GitHub Actions workflow audit
+
+    static func workflowTests() -> [Result] {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ds-wf-\(UUID().uuidString)")
+        let wf = dir.appendingPathComponent(".github/workflows")
+        try? FileManager.default.createDirectory(at: wf, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let bad = """
+        on:
+          pull_request_target:
+        jobs:
+          build:
+            runs-on: ubuntu-latest
+            steps:
+              - uses: actions/checkout@v4
+                with:
+                  ref: ${{ github.event.pull_request.head.sha }}
+              - uses: tj-actions/changed-files@v45
+              - run: |
+                  echo "${{ github.event.pull_request.title }}"
+        """
+        let good = """
+        on: pull_request
+        permissions:
+          contents: read
+        jobs:
+          build:
+            runs-on: ubuntu-latest
+            steps:
+              - uses: tj-actions/changed-files@0123456789abcdef0123456789abcdef01234567
+              - env:
+                  TITLE: ${{ github.event.pull_request.title }}
+                run: echo "$TITLE"
+        """
+        try? bad.write(to: wf.appendingPathComponent("bad.yml"), atomically: true, encoding: .utf8)
+        try? good.write(to: wf.appendingPathComponent("good.yml"), atomically: true, encoding: .utf8)
+        let r = Reporter(scoper: Scoper([]), decisions: DecisionSet(appRules: [], repoFolders: []))
+        AccountsScanner(reporter: r, project: Project(name: "t", kind: .generic)).workflows(dir.path)
+        func has(_ id: String, _ file: String) -> Bool { r.findings.contains { $0.checkID == id && $0.resource.contains(file) } }
+        let unpinned = r.findings.first { $0.checkID == "supply.unpinned_actions" }
+        return [
+            Result(name: "Workflows: pwn request (pull_request_target + PR checkout) detected", ok: has("supply.pwn_request", "bad.yml"), detail: ""),
+            Result(name: "Workflows: script injection in run: detected", ok: has("supply.script_injection", "bad.yml"), detail: ""),
+            Result(name: "Workflows: env-var pattern not flagged (no false positive)", ok: !has("supply.script_injection", "good.yml"), detail: ""),
+            Result(name: "Workflows: tag-pinned action flagged, SHA-pinned not", ok: unpinned?.evidence.contains("@v45") == true && unpinned?.evidence.contains("0123456789") == false,
+                   detail: unpinned?.evidence ?? "none"),
+            Result(name: "Workflows: missing permissions flagged only where missing", ok: has("supply.token_permissions", "bad.yml") && !has("supply.token_permissions", "good.yml"), detail: ""),
+        ]
+    }
+
     // MARK: reports from older versions
 
     static func compatTest() -> Result {
@@ -118,6 +182,7 @@ public enum SelfTest {
     // MARK: injection detectors against the local vulnerable server
 
     static func injectionTests(_ base: URL) async -> [Result] {
+        _ = try? await URLSession.shared.data(from: base.appendingPathComponent("reset"))
         var cfg = Project.Recon(); cfg.authorized = true; cfg.injection = true
         let r = Reporter(scoper: Scoper([]), decisions: DecisionSet(appRules: [], repoFolders: []))
         let atk = Attacks(reporter: r, ctx: ReconContext(domains: ["127.0.0.1"]), config: cfg, secrets: ScanSecrets())
@@ -150,6 +215,43 @@ public enum SelfTest {
                           detail: bypass.map { $0.title }.joined(separator: "; ").isEmpty ? "nothing found" : bypass.map { $0.title }.joined(separator: "; ")))
         out.append(Result(name: "Bypass: /locked (properly protected) has no false positive", ok: !bypass.contains { $0.resource.contains("/locked") },
                           detail: bypass.contains { $0.resource.contains("/locked") } ? "false positive" : "clean"))
+
+        // Next.js middleware bypass
+        let (g1, hit1) = await atk.middlewareProbe(base.appendingPathComponent("next-protected"))
+        let (g2, hit2) = await atk.middlewareProbe(base.appendingPathComponent("next-safe"))
+        out.append(Result(name: "Next.js: middleware bypass via x-middleware-subrequest detected", ok: g1 && hit1 != nil, detail: hit1.map { "opened with \($0.0.prefix(24))…" } ?? "not opened"))
+        out.append(Result(name: "Next.js: gate that ignores the header has no false positive", ok: g2 && hit2 == nil, detail: hit2 == nil ? "clean" : "false positive"))
+
+        // Web cache deception (test user A)
+        let ta = TestAccounts(attacks: atk)
+        let userA = TestAccounts.Session(access: "tokA", ids: ["user-a-123"], label: "A")
+        var before2 = Set(r.findings.map { $0.id })
+        await ta.cacheDeception(A: userA, urls: [base.appendingPathComponent("account-safe")])
+        let safeHit = r.findings.contains { !before2.contains($0.id) && $0.checkID == "attack.cache.deception" }
+        before2 = Set(r.findings.map { $0.id })
+        await ta.cacheDeception(A: userA, urls: [base.appendingPathComponent("account")])
+        let cdHit = r.findings.contains { !before2.contains($0.id) && $0.checkID == "attack.cache.deception" }
+        out.append(Result(name: "Cache deception: /account/x.css cached for strangers is detected", ok: cdHit, detail: cdHit ? "found" : "nothing found"))
+        out.append(Result(name: "Cache deception: route that 404s unknown suffixes has no false positive", ok: !safeHit, detail: safeHit ? "false positive" : "clean"))
+
+        // Race condition (staging) and AI endpoint
+        var stg = Project.Recon(); stg.authorized = true; stg.environment = .staging
+        stg.racePaths = ["POST \(base.absoluteString)/redeem {}", "POST \(base.absoluteString)/redeem-safe {}"]
+        stg.aiTests = true
+        let ctx2 = ReconContext(domains: ["127.0.0.1"])
+        ctx2.add(Found(kind: .apiEndpoint, value: base.absoluteString, source: "selftest"))
+        ctx2.addPath("/api/chat", source: "selftest")
+        let r2 = Reporter(scoper: Scoper([]), decisions: DecisionSet(appRules: [], repoFolders: []))
+        let atk2 = Attacks(reporter: r2, ctx: ctx2, config: stg, secrets: ScanSecrets())
+        await TestAccounts(attacks: atk2).raceConditions(A: userA)
+        let races = r2.findings.filter { $0.checkID == "attack.edge.race" }
+        out.append(Result(name: "Race: non-atomic voucher redeemed more than once is detected", ok: races.contains { $0.resource.hasSuffix("/redeem") },
+                          detail: races.map { $0.title }.joined(separator: "; ").isEmpty ? "nothing found" : races.map { $0.title }.joined(separator: "; ")))
+        out.append(Result(name: "Race: atomic voucher has no false positive", ok: !races.contains { $0.resource.hasSuffix("/redeem-safe") }, detail: ""))
+        await atk2.aiEndpoints()
+        let ai = r2.findings.map { $0.checkID }
+        out.append(Result(name: "AI: open chat endpoint detected", ok: ai.contains("attack.ai.open"), detail: ""))
+        out.append(Result(name: "AI: system-prompt leak detected", ok: ai.contains("attack.ai.prompt_leak"), detail: ""))
         return out
     }
 }

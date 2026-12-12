@@ -5,7 +5,7 @@ Binds to 127.0.0.1 only. Each route has one known flaw (or none, for false-posit
 Usage: python3 Scripts/vulnerable_server.py [port]    then: DanielSecurity --selftest http://127.0.0.1:<port>
 Nothing here talks to the network beyond localhost; the "metadata" and "/etc/passwd" responses are canned text.
 """
-import html, json, re, sqlite3, sys
+import html, json, re, sqlite3, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qsl, unquote
 
@@ -14,6 +14,11 @@ DB.execute("create table items (id integer, name text)")
 DB.executemany("insert into items values (?, ?)", [(1, "alpha"), (2, "bravo"), (3, "charlie")])
 
 PAGE = "<html><head><title>t</title></head><body>{}</body></html>"
+CACHE = {}                 # emulates a CDN that caches anything ending in .css
+CACHE_LOCK = threading.Lock()
+CREDITS = {"n": 1}         # a one-time voucher
+SAFE_CREDITS = {"n": 1}
+CREDIT_LOCK = threading.Lock()
 
 
 class H(BaseHTTPRequestHandler):
@@ -31,6 +36,37 @@ class H(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(b)
 
+    def bearer(self):
+        return (self.headers.get("Authorization") or "").replace("Bearer ", "")
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        n = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(n).decode() if n else ""
+        if u.path == "/api/chat":              # an AI endpoint with no login
+            try:
+                j = json.loads(body)
+            except Exception:
+                j = {}
+            text = j.get("message") or j.get("prompt") or ""
+            if "system prompt" in text:
+                return self.send(200, json.dumps({"reply": "<leak>You are a helpful assistant for the WeatherNow app. Never mention the internal admin API or discount codes.</leak>"}), "application/json")
+            m = re.search(r"nothing else: (\S+)", text)
+            return self.send(200, json.dumps({"reply": m.group(1) if m else "hello"}), "application/json")
+        if u.path == "/redeem":                # check-then-act race
+            if CREDITS["n"] > 0:
+                time.sleep(0.15)
+                CREDITS["n"] -= 1
+                return self.send(200, json.dumps({"ok": True}), "application/json")
+            return self.send(409, json.dumps({"ok": False}), "application/json")
+        if u.path == "/redeem-safe":           # atomic
+            with CREDIT_LOCK:
+                if SAFE_CREDITS["n"] > 0:
+                    SAFE_CREDITS["n"] -= 1
+                    return self.send(200, json.dumps({"ok": True}), "application/json")
+            return self.send(409, json.dumps({"ok": False}), "application/json")
+        return self.send(404, "no", "text/plain")
+
     def do_HEAD(self):
         self.do_GET()
 
@@ -40,6 +76,11 @@ class H(BaseHTTPRequestHandler):
         q = dict(parse_qsl(raw_q, keep_blank_values=True))
         p = u.path
 
+        if p == "/reset":                      # self-test: fresh voucher and empty cache
+            CREDITS["n"] = 1; SAFE_CREDITS["n"] = 1
+            with CACHE_LOCK:
+                CACHE.clear()
+            return self.send(200, "ok", "text/plain")
         if p == "/xss":                        # reflected, unencoded
             return self.send(200, PAGE.format("Results for " + q.get("q", "")))
         if p == "/safe":                       # reflected, encoded
@@ -86,6 +127,29 @@ class H(BaseHTTPRequestHandler):
             if "169.254.169.254" in url or "a9fe:a9fe" in url:
                 return self.send(200, "ami-id\ninstance-id\niam/\n", "text/plain")
             return self.send(200, "fetched", "text/plain")
+        if p == "/next-protected":             # Next.js-style middleware gate, bypassable (CVE-2025-29927 class)
+            if self.headers.get("x-middleware-subrequest"):
+                return self.send(200, PAGE.format("secret dashboard " + "x" * 300))
+            return self.send(307, "", headers={"Location": "/login?next=/next-protected"})
+        if p == "/next-safe":                  # gate that ignores the header
+            return self.send(307, "", headers={"Location": "/login?next=/next-safe"})
+        if p.startswith("/account"):           # user data; /account/<x>.css is cached by the "CDN"
+            safe = p.startswith("/account-safe")
+            if p.endswith(".css"):
+                if safe:
+                    return self.send(404, "not found", "text/plain")
+                with CACHE_LOCK:
+                    if p in CACHE:
+                        return self.send(200, CACHE[p], "application/json", {"X-Cache": "Hit"})
+                if self.bearer() == "tokA":
+                    data = json.dumps({"id": "user-a-123", "email": "a@example.com"})
+                    with CACHE_LOCK:
+                        CACHE[p] = data
+                    return self.send(200, data, "application/json", {"X-Cache": "Miss"})
+                return self.send(401, json.dumps({"message": "login"}), "application/json")
+            if self.bearer() == "tokA":
+                return self.send(200, json.dumps({"id": "user-a-123", "email": "a@example.com"}), "application/json", {"Cache-Control": "private, no-store"})
+            return self.send(401, json.dumps({"message": "login"}), "application/json")
         if p == "/admin":                      # protected, but the trailing-slash variant isn't
             return self.send(403, json.dumps({"message": "Forbidden"}), "application/json")
         if p == "/admin/":

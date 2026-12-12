@@ -92,7 +92,8 @@ public enum Scenarios {
         var out: [Scenario] = []
         let makers: [(Facts) -> [Scenario]] = [leakedKeys, guestAWS, signupAWS, forgedToken, openAPI, crossUser, admin, database, storage,
                                                websocket, lambdaURL, takeover, passwordReuse, phishing, wifi, scriptInjection,
-                                               injections, pathBypass, oauthTheft, tokenAfterLogout, awsTakeover]
+                                               injections, pathBypass, oauthTheft, tokenAfterLogout, awsTakeover,
+                                               knownExploits, supplyChain, stolenLogins, connectedApps, aiAbuse, edgeAttacks]
         for make in makers {
             out += make(f)
         }

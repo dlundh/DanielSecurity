@@ -71,6 +71,8 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
         public var testUserB = ""
         public var objectPaths: [String] = []        // e.g. /users/{id}, /posts/{postId} for cross-user tests
         public var injection = true                  // send detection-only injection probes (XSS, SQL, NoSQL, SSTI, traversal, redirect, SSRF)
+        public var aiTests = false                   // send a few short messages to AI/chat endpoints (costs tokens, may be stored)
+        public var racePaths: [String] = []          // staging: "POST /api/redeem {json}" - must succeed once; tried in parallel
         public var environment: Environment = .production
         public init() {}
 
@@ -78,7 +80,7 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
 
         enum CodingKeys: String, CodingKey {
             case enabled, domains, certificateLogs, javascript, codeSearch, appBuild, level, authorized, maxHosts, testUserA, testUserB, objectPaths
-            case injection, environment
+            case injection, environment, aiTests, racePaths
         }
 
         public init(from d: Decoder) throws {
@@ -89,6 +91,24 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
             level = v(.level, .safe); authorized = v(.authorized, false); maxHosts = v(.maxHosts, 30)
             testUserA = v(.testUserA, ""); testUserB = v(.testUserB, ""); objectPaths = v(.objectPaths, [])
             injection = v(.injection, true); environment = v(.environment, .production)
+            aiTests = v(.aiTests, false); racePaths = v(.racePaths, [])
+        }
+    }
+
+    /// What attackers go after when they don't break the app: your accounts, build pipeline, dependencies and dev machine.
+    public struct Accounts: Codable, Hashable, Sendable {
+        public var enabled = true
+        public var githubRepos: [String] = []        // owner/repo; repos from Source folders are added automatically
+        public var thisMac = true                    // npm/AWS tokens and AI-tool MCP servers on this Mac (names only, never values)
+        public var leakedLogins = true               // infostealer exposure counts for your domains, registrar lock/expiry
+        public init() {}
+        enum CodingKeys: String, CodingKey { case enabled, githubRepos, thisMac, leakedLogins }
+        public init(from d: Decoder) throws {
+            let c = try d.container(keyedBy: CodingKeys.self)
+            enabled = ((try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? nil) ?? true
+            githubRepos = ((try? c.decodeIfPresent([String].self, forKey: .githubRepos)) ?? nil) ?? []
+            thisMac = ((try? c.decodeIfPresent(Bool.self, forKey: .thisMac)) ?? nil) ?? true
+            leakedLogins = ((try? c.decodeIfPresent(Bool.self, forKey: .leakedLogins)) ?? nil) ?? true
         }
     }
 
@@ -108,6 +128,7 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
     public var source = Source()
     public var deep = Deep()
     public var recon = Recon()
+    public var accounts = Accounts()
 
     public init(name: String, kind: Kind) {
         self.name = name
@@ -118,7 +139,7 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
         if kind == .iosApp { mobile.enabled = true }
     }
 
-    enum CodingKeys: String, CodingKey { case id, name, kind, aws, endpoints, mobile, source, deep, recon }
+    enum CodingKeys: String, CodingKey { case id, name, kind, aws, endpoints, mobile, source, deep, recon, accounts }
 
     /// Tolerant decoding so projects saved by older versions keep loading.
     public init(from d: Decoder) throws {
@@ -131,6 +152,7 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
         mobile = (try? c.decodeIfPresent(Mobile.self, forKey: .mobile)) ?? Mobile()
         source = (try? c.decodeIfPresent(Source.self, forKey: .source)) ?? Source()
         deep = (try? c.decodeIfPresent(Deep.self, forKey: .deep)) ?? Deep()
+        accounts = (try? c.decodeIfPresent(Accounts.self, forKey: .accounts)) ?? Accounts()
         if let r = try? c.decodeIfPresent(Recon.self, forKey: .recon) {
             recon = r
         } else {
@@ -159,6 +181,7 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
         if endpoints.enabled { m.append("Endpoints") }
         if mobile.enabled { m.append("iOS app") }
         if source.enabled { m.append("Source") }
+        if accounts.enabled { m.append("Accounts & supply chain") }
         if deep.prowler || deep.nuclei || deep.trivy { m.append("Deep scan") }
         return m
     }

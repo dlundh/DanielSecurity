@@ -122,6 +122,8 @@ extension FindingCategory {
         case .mobile: "iphone"
         case .source: "chevron.left.forwardslash.chevron.right"
         case .dependencies: "shippingbox"
+        case .supplyChain: "link"
+        case .accounts: "person.badge.key"
         }
     }
 }

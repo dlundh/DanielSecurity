@@ -4,7 +4,7 @@ import Foundation
 public enum Exporter {
     public enum Area: String, CaseIterable, Codable {
         case attack = "Attack paths (fix first)", app = "App code", backend = "Backend & site code", infra = "Cloud infrastructure",
-             edge = "Web & API configuration", dns = "DNS & email"
+             edge = "Web & API configuration", dns = "DNS & email", pipeline = "Build pipeline & dependencies", accounts = "Accounts & this Mac"
         var whereText: String {
             switch self {
             case .attack: "Wherever the chain is cheapest to break - usually an IAM role policy, Cognito setting, API authorizer/ownership check, bucket policy or a leaked key"
@@ -13,6 +13,8 @@ public enum Exporter {
             case .infra: "IaC (CDK / SAM / SST / Amplify / CloudFormation / Terraform), or the AWS console if not codified"
             case .edge: "Web server / CloudFront / API Gateway / WAF config, or response-header middleware"
             case .dns: "DNS provider (Route 53, Cloudflare, …)"
+            case .pipeline: "Repo: .github/workflows, package.json / .npmrc, GitHub repo settings"
+            case .accounts: "Account settings (GitHub, registrar, AWS, AI tools) - mostly done by a person"
             }
         }
     }
@@ -39,6 +41,8 @@ public enum Exporter {
         case .mobile: return .app
         case .aws: return .infra
         case .dns: return .dns
+        case .supplyChain: return .pipeline
+        case .accounts: return .accounts
         case .dependencies: return f.resource.contains("SwiftURL") || f.resource.contains("CocoaPods") ? .app : .backend
         case .source: return f.checkID.hasPrefix("trivy.") && !f.checkID.hasPrefix("trivy.secret") ? .infra : .backend
         case .endpoints:
@@ -55,6 +59,8 @@ public enum Exporter {
         (#"^aws\.scan\.root"#, "Re-run DanielSecurity with a non-root audit profile."),
         (#"^aws\.accessanalyzer"#, "Confirm with the owner whether the external access is intended."),
         (#"^dns\."#, "DNS changes are made at the DNS provider; the agent can prepare the exact records."),
+        (#"^(acct|mac)\."#, "Account and machine settings are changed by a person; the agent can list the exact steps."),
+        (#"^supply\.(worm_ioc|npm_token_repo)"#, "Treat as a compromise: a person must rotate tokens and review audit logs."),
     ]
 
     static let priority: [Severity: String] = [.critical: "P0 - fix before next release", .high: "P1 - fix in next build",

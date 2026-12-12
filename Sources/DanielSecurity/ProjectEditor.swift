@@ -26,6 +26,7 @@ struct ProjectEditor: View {
                 general
                 recon
                 if project.recon.level == .testAccounts { testAccounts }
+                accounts
                 aws
                 endpoints
                 mobile
@@ -116,6 +117,18 @@ struct ProjectEditor: View {
                     Picker("Environment", selection: $project.recon.environment) {
                         ForEach(Project.Recon.Environment.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                     }
+                    Toggle(isOn: $project.recon.aiTests) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Test AI / chat endpoints")
+                            Text("Sends 2-3 short messages to each one found: costs a few tokens and may appear in chat history.").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    if project.recon.environment == .staging && project.recon.level == .testAccounts {
+                        LabeledContent("Race-condition actions") {
+                            LinesEditor(items: $project.recon.racePaths, placeholder: "POST /api/vouchers/redeem {\"code\":\"TEST1\"}", height: 52)
+                        }
+                        Text("Actions that must only succeed once. Each is sent 15 times at once as test user A.").font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 Toggle(isOn: $project.recon.authorized) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -129,6 +142,35 @@ struct ProjectEditor: View {
         } footer: {
             if project.recon.enabled {
                 Text("Safe verification uses what it finds the way an attacker would - e.g. trading a Cognito identity pool ID for guest AWS keys and seeing what they can read, checking open sign-up, calling APIs without a login, listing buckets, validating leaked keys. It is read-only: no password guessing, nothing created or changed. It never uses your own AWS credentials.")
+            }
+        }
+    }
+
+    var accounts: some View {
+        Section {
+            Toggle("Check accounts, build pipelines and dependencies", isOn: $project.accounts.enabled)
+            if project.accounts.enabled {
+                Toggle(isOn: $project.accounts.thisMac) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Check this Mac for tokens worms steal")
+                        Text("npm and AWS tokens on disk, MCP servers in AI tools. Names and locations only - never values.").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Toggle(isOn: $project.accounts.leakedLogins) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Check domains for stolen logins and hijack risk")
+                        Text("Infostealer exposure counts (Hudson Rock), registrar lock, expiry and DNSSEC.").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                LabeledContent("GitHub repos") {
+                    LinesEditor(items: $project.accounts.githubRepos, placeholder: "owner/repo", height: 40)
+                }
+            }
+        } header: {
+            Text("Accounts, supply chain & this Mac")
+        } footer: {
+            if project.accounts.enabled {
+                Text("Repos in Source folders are added automatically. GitHub checks use your `gh` login, read-only: 2FA, installed apps, keys, workflow permissions, branch protection, secret scanning.")
             }
         }
     }

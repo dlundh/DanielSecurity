@@ -97,11 +97,37 @@ It also runs **hardening checks** on every discovered site: TLS, headers, cookie
 
 A shortest-path search then runs from every foothold an attacker can get to "administrator of the account": Cognito guest and logged-in roles, GitHub Actions roles, roles trusting `*`, Lambda and EC2 roles, and leaked user keys. When the attacker's view has already shown the foothold is reachable (for example, guest keys are handed out), the scenario shows the full chain from outside to admin.
 
+**Known-exploited software.** Versions are read from outside: Server and X-Powered-By headers, WordPress generator tags and asset versions, and Next.js/React versions from the JavaScript bundles. They're checked against:
+- OSV advisories for npm packages
+- WordPress.org's own stable-check
+- endoflife.date (PHP, nginx, Apache, Drupal)
+- CISA's Known Exploited Vulnerabilities catalogue, so "attackers are using this right now" stands out
+
+A read-only probe tests the Next.js middleware authorization bypass (`x-middleware-subrequest`).
+
+**Accounts, supply chain & this Mac.** Most 2026 breaches used logins, not exploits. This section covers:
+- **GitHub Actions:** pwn requests (`pull_request_target` checking out PR code), script injection from issue/PR titles, tag-pinned third-party actions, workflow token permissions, worm markers.
+- **npm:** dependencies that run install scripts, `ignore-scripts`, committed tokens, publishing without trusted publishing.
+- **GitHub, through your `gh` login (read-only):** 2FA, installed apps and how many repos they can write to, old SSH keys, deploy keys, default workflow token, branch protection, secret scanning.
+- **This Mac (names and locations only):** plaintext npm tokens, long-lived AWS keys, MCP servers in AI tools that download the latest npm package on every launch.
+- **Your domains:** registrar transfer lock, expiry and DNSSEC (RDAP), and infostealer exposure counts (Hudson Rock's public lookup).
+- **A checklist** for accounts that can't be checked automatically, such as your registrar, Apple Developer, Stripe, and Google or Microsoft admin.
+
+**Connected vendors and AI cost.**
+- With the inside view on: AWS roles that other accounts (vendors) can assume, with when each was last used, and app-facing roles that can run Bedrock models on your bill.
+- Opt-in: AI and chat endpoints are probed for use without a login and for leaking their system prompt. This sends a few short messages.
+
+**Edge attacks.**
+- Exposed admin panels such as WordPress, Plesk, cPanel, phpMyAdmin, Webmin and Tomcat. It only fetches them and never tries a password.
+- Web cache deception, with a test account.
+- Unkeyed-header cache poisoning, on unique cache-buster URLs only.
+- **Staging only:** HTTP request smuggling timing probes (CL.TE / TE.CL), and race conditions on actions you list that must succeed only once (sent 15 times at once).
+
 **Self-test.** `DanielSecurity --selftest` checks the escalation graph against IAM fixtures, the JWT key-confusion encoder, and loading of old reports. To also check every injection and bypass detector, run it against the bundled, deliberately vulnerable local server:
 
 ```bash
 python3 Scripts/vulnerable_server.py 48765 &
-$APP --selftest http://127.0.0.1:48765      # each detector must fire on its vulnerable route and stay quiet on the safe ones
+$APP --selftest http://127.0.0.1:48765      # 37 checks: each detector must fire on its vulnerable case and stay quiet on its safe twin
 ```
 
 **What it can't replace.** A good human pen test still finds business-logic flaws, such as abusing tips, refunds or race conditions in ways nobody designed for, plus creative multi-step chains. It also gives you an independent report you can hand to customers or auditors. DanielSecurity covers the systematic part every week, so a pen tester finds far less when you do need one.

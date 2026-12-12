@@ -83,7 +83,8 @@ final class Attacks: @unchecked Sendable {
         let steps: [(String, () async -> Void)] = [
             ("leaked keys", validateSecrets), ("Cognito user pools", cognitoUserPools), ("Cognito identity pools", identityPools),
             ("S3 buckets", buckets), ("takeovers", takeovers), ("APIs without login", unauthenticatedAPIs),
-            ("injection (detection-only)", injection), ("access-control bypasses", accessBypasses), ("sign-in flows", signInFlows), ("WebSockets", websockets), ("AppSync", appsync),
+            ("injection (detection-only)", injection), ("access-control bypasses", accessBypasses), ("Next.js middleware bypass", nextMiddlewareBypass), ("sign-in flows", signInFlows),
+            ("admin & login panels", loginPanels), ("AI endpoints", aiEndpoints), ("cache poisoning", unkeyedHeaders), ("request smuggling", smuggling), ("WebSockets", websockets), ("AppSync", appsync),
             ("Firebase", firebase), ("Supabase", supabase),
         ]
         for (i, (name, step)) in steps.enumerated() {
@@ -822,6 +823,8 @@ struct TestAccounts {
         await accessMatrix(A: A, B: B, urls: Array(concrete.prefix(80)))
         predictableIDs(A: A, B: B)
         await massAssignment(A: A, urls: Array(concrete.prefix(80)))
+        await cacheDeception(A: A, urls: Array(concrete.prefix(80)))
+        await raceConditions(A: A)
         await tokenAttacks(A: A, urls: Array(concrete.prefix(80)))   // last: ends by signing test user A out
     }
 }

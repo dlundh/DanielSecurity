@@ -47,6 +47,7 @@ public enum ScanEngine {
         if project.endpoints.enabled { plan.append(("web", 0.2)) }
         if project.mobile.enabled { plan.append(("ios", 0.1)) }
         if project.source.enabled { plan.append(("source", 0.15)) }
+        if project.accounts.enabled { plan.append(("accounts", 0.12)) }
         if project.deep.prowler || project.deep.nuclei || project.deep.trivy { plan.append(("deep", 0.3)) }
         let total = max(plan.reduce(0) { $0 + $1.1 }, 0.0001)
         var pos = 0.0
@@ -95,6 +96,8 @@ public enum ScanEngine {
                 } else {
                     await MobileScanner(reporter: r, path: project.mobile.ipaPath).run()
                 }
+            case "accounts":
+                await AccountsScanner(reporter: r, project: project).run(from: a, to: b)
             case "source":
                 await SourceScanner(reporter: r, folders: project.source.folders, dependencyCVEs: project.source.dependencyCVEs).run(from: a, to: b)
             case "deep":
