@@ -359,6 +359,56 @@
    "remediation": "",
    "refs": [],
    "scope": "project"
+  },
+  {
+   "checkID": "attack.inject.body_sqli",
+   "title": "SQL injection in email of POST /v1/auth/login",
+   "severity": "critical",
+   "category": "Attack path",
+   "resource": "https://api.weathernow.example/v1/auth/login",
+   "evidence": "A single quote in \"email\" produced a PostgreSQL error (source: browser on app.weathernow.example)",
+   "remediation": "Use parameterised queries / your ORM's bind parameters for every value from the request body.",
+   "refs": [],
+   "scope": "project",
+   "path": [
+    {
+     "label": "Send",
+     "detail": "POST /v1/auth/login with email=\u2026'"
+    },
+    {
+     "label": "Find the parameter",
+     "detail": "email in the JSON login body"
+    },
+    {
+     "label": "Result",
+     "detail": "PostgreSQL error - attacker can read or bypass the database"
+    }
+   ]
+  },
+  {
+   "checkID": "attack.inject.dom_xss",
+   "title": "DOM-based XSS via q on #/search",
+   "severity": "high",
+   "category": "Attack path",
+   "resource": "https://app.weathernow.example/#/search?q=%3Cimg%20src%3Dx%20onerror%3D...%3E",
+   "evidence": "Opening the page with q=<img src=x onerror=\u2026> made the browser run our code (it set a marker in the page)",
+   "remediation": "Never write URL-derived values into the DOM as HTML (innerHTML, dangerouslySetInnerHTML). Use text bindings and a strict Content-Security-Policy.",
+   "refs": [],
+   "scope": "project",
+   "path": [
+    {
+     "label": "Craft a link",
+     "detail": "q=<payload> on #/search"
+    },
+    {
+     "label": "Find the parameter",
+     "detail": "q on the search page"
+    },
+    {
+     "label": "Victim opens it",
+     "detail": "their browser runs the attacker's script in your site"
+    }
+   ]
   }
  ],
  "log": [],
@@ -567,6 +617,30 @@
     "target": "14 requests",
     "outcome": "worked",
     "detail": "1 route(s) returned B's data to A"
+   },
+   {
+    "area": "crawl",
+    "target": "app.weathernow.example",
+    "outcome": "worked",
+    "detail": "Browsed 28 page(s) signed in as test user A; recorded 64 request(s) the app makes"
+   },
+   {
+    "area": "openapi",
+    "target": "2 base(s)",
+    "outcome": "blocked",
+    "detail": "No published OpenAPI/Swagger spec found"
+   },
+   {
+    "area": "inject.dom",
+    "target": "19 parameter(s)",
+    "outcome": "worked",
+    "detail": "1 DOM XSS found in the browser"
+   },
+   {
+    "area": "inject.body",
+    "target": "11 request(s)",
+    "outcome": "worked",
+    "detail": "1 flaw(s) in request bodies; 6 data-changing request(s) left for staging"
    }
   ]
  }

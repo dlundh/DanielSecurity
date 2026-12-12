@@ -4,12 +4,19 @@ import Foundation
 
 extension Scenarios {
     static func injections(_ f: Facts) -> [Scenario] {
-        let attempt = f.tried("inject").first
+        let attempt = f.tried("inject").first ?? f.tried("inject.body").first ?? f.tried("inject.dom").first
         let blind = f.tried("inject.blind").first
         guard attempt != nil || !f.prefixed("attack.inject.").isEmpty else { return [] }
         let classes: [(String, String, String, String, Severity)] = [
             ("attack.inject.sqli", "Read your whole database through SQL injection", "Every table: users, payments, private data", "sqli", .critical),
             ("attack.inject.sqli_bool", "Read your whole database through SQL injection", "Every table: users, payments, private data", "sqli", .critical),
+            ("attack.inject.login_bypass", "Sign in as your first user (often the admin) without a password", "That account and everything it can do", "login", .critical),
+            ("attack.inject.body_sqli", "Read your whole database through SQL injection", "Every table: users, payments, private data", "sqli", .critical),
+            ("attack.inject.body_nosql", "Bypass your database filters with NoSQL operators", "Records that belong to other users", "nosql", .critical),
+            ("attack.inject.body_ssti", "Run code on your server through template injection", "Your server, its secrets and its AWS credentials", "ssti", .critical),
+            ("attack.inject.body_traversal", "Read files off your server through path traversal", "Config files, keys and source code", "traversal", .critical),
+            ("attack.inject.body_ssrf", "Steal your server's AWS credentials through SSRF", "The server's AWS role - see the AWS takeover scenario for how far it goes", "ssrf", .critical),
+            ("attack.inject.dom_xss", "Take over a visitor's session with a crafted link (DOM XSS)", "Their account, their data, anything they can do in your app", "domxss", .high),
             ("attack.inject.nosql", "Bypass your database filters with NoSQL operators", "Records that belong to other users", "nosql", .critical),
             ("attack.inject.ssti", "Run code on your server through template injection", "Your server, its secrets and its AWS credentials", "ssti", .critical),
             ("attack.inject.traversal", "Read files off your server through path traversal", "Config files, keys and source code", "traversal", .critical),

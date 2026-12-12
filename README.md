@@ -123,14 +123,21 @@ A read-only probe tests the Next.js middleware authorization bypass (`x-middlewa
 - Unkeyed-header cache poisoning, on unique cache-buster URLs only.
 - **Staging only:** HTTP request smuggling timing probes (CL.TE / TE.CL), and race conditions on actions you list that must succeed only once (sent 15 times at once).
 
+**Browser crawl.** A hidden browser (Apple's WebKit, nothing to install) visits up to 30 pages and the app's own client-side routes. With a test account's username and password it signs in through the app's own form first, so it sees the signed-in app. It records every request the web app makes, including request bodies, and types a harmless word into search boxes. It never clicks buttons or submits forms other than search and sign-in. Without test credentials it makes one sign-in attempt with a made-up account, so the login request can be tested too. It also tests DOM-based XSS by putting a marker payload in URL parameters and checking whether the page itself runs it. At most 4 minutes per site.
+
+**Request bodies.** Bodies come from the browser crawl and from published OpenAPI/Swagger specs (example bodies are generated from the schema). Each field is tested for SQL errors, NoSQL operators (`{"$ne":null}`), template injection, path traversal and SSRF. GraphQL documents are never changed, only their variables.
+- Production: only requests that look read-only (login, search, lookup, validate, track).
+- Staging: also requests that change data, negative quantities and amounts, and the classic `' OR 1=1--` login bypass (on a made-up account).
+- DELETE is never sent.
+
 **Self-test.** `DanielSecurity --selftest` checks the escalation graph against IAM fixtures, the JWT key-confusion encoder, and loading of old reports. To also check every injection and bypass detector, run it against the bundled, deliberately vulnerable local server:
 
 ```bash
 python3 Scripts/vulnerable_server.py 48765 &
-$APP --selftest http://127.0.0.1:48765      # 38 checks: each detector must fire on its vulnerable case and stay quiet on its safe twin
+$APP --selftest http://127.0.0.1:48765      # 44 checks: each detector must fire on its vulnerable case and stay quiet on its safe twin
 ```
 
-**Benchmark.** DanielSecurity is measured against OWASP Juice Shop, a deliberately vulnerable shop with published flaws, using `Scripts/benchmark/juiceshop.py`. The ground truth is 22 flaws a scanner with two user accounts could find in principle. Current result: **15/22 (68%)**.
+**Benchmark.** DanielSecurity is measured against OWASP Juice Shop, a deliberately vulnerable shop with published flaws, using `Scripts/benchmark/juiceshop.py`. The ground truth is 22 flaws a scanner with two user accounts could find in principle. Current result: **17/22 (77%)**, up from 15/22 before the browser crawl and request-body testing.
 
 | Area | Found |
 |---|---|
@@ -139,11 +146,13 @@ $APP --selftest http://127.0.0.1:48765      # 38 checks: each detector must fire
 | Forged tokens: alg=none, RS256→HS256 with the exposed public key | 2/2 |
 | GET-parameter injection: SQL in search, open redirect with allow-list bypass | 2/2 |
 | Errors and headers | 2/2 |
-| Mass assignment at sign-up (staging) | 1/3 POST-body flaws |
-| XSS that only happens in the browser | 0/2 |
+| Request bodies: SQL injection in login (plus login bypass on staging), mass assignment at sign-up | 2/3 |
+| XSS that only happens in the browser: DOM XSS in search | 1/2 |
 | Rate limiting (an opt-in probe), outdated components in downloadable files, chatbot | 0/3 |
 
-The misses map to planned work: testing request bodies from API schemas, and a headless-browser crawler.
+Still missed: XSS on the order-tracking page, NoSQL injection in review edits (needs a write the crawler doesn't make), rate limiting, outdated components in a downloadable backup file, and the chatbot.
+
+A second benchmark, OWASP crAPI (`Scripts/benchmark/crapi.py`, 12 API flaws), currently scores **0/12**. The signed-in crawl now sees crAPI's real API calls (dashboard, vehicles, posts, orders, mechanic reports), but the cross-user tests don't yet reuse those requests. That's the next piece of work.
 
 ```bash
 docker run -d --name ds-juice -p 127.0.0.1:3000:3000 bkimminich/juice-shop
