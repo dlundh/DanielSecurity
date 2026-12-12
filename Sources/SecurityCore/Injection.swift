@@ -14,6 +14,7 @@ extension Attacks {
         var base: URL               // scheme://host/path, no query
         var params: [String]
         var source: String
+        var guessed = false          // parameter names guessed rather than seen in your code
     }
 
     final class Box: @unchecked Sendable {
@@ -37,22 +38,27 @@ extension Attacks {
         var out: [InjectTarget] = []
         let webHosts = ctx.locked { ctx.hosts.values.filter { $0.status == 200 }.map { $0.name } }.sorted()
         let bases = apiBases()
+        let parents = ctx.locked { Array(ctx.paths.keys) }.filter { !$0.contains("{") && !$0.contains("$") && $0.split(separator: "/").count >= 2 }.sorted().prefix(12)
         for (key, names) in params where key != "*" {
+            // "/search?q=" is often appended to a parent ("/rest/products") - try those joins too
+            if key.hasPrefix("/"), key.split(separator: "/").count == 1, let b = (bases + webHosts.map { ctx.origin($0) }).first {
+                for parent in parents { if let u = URL(string: b + parent + key) { out.append(InjectTarget(base: u, params: Array(names).sorted(), source: "route pieces joined as your code does")) } }
+            }
             if key.hasPrefix("http"), let u = URL(string: key) {
                 out.append(InjectTarget(base: u, params: Array(names).sorted(), source: ctx.locked { ctx.paths[u.path] } ?? "your site's code"))
             } else if key.hasPrefix("/") {
-                for b in (bases + webHosts.map { "https://\($0)" }).prefix(4) {
+                for b in (bases + webHosts.map { ctx.origin($0) }).prefix(4) {
                     if let u = URL(string: b + key) { out.append(InjectTarget(base: u, params: Array(names).sorted(), source: ctx.locked { ctx.paths[key] } ?? "your code")) }
                 }
             }
         }
         // Routes that answered without login: try the parameter names your code uses, then common ones.
         for u in openRoutes.prefix(10) {
-            out.append(InjectTarget(base: u, params: Array(Set(generic + Attacks.commonParams)).sorted().prefix(14).map { $0 }, source: "a route that answers without login"))
+            out.append(InjectTarget(base: u, params: Array(Set(generic + Attacks.commonParams)).sorted().prefix(8).map { $0 }, source: "a route that answers without login", guessed: true))
         }
         // Site search (WordPress uses ?s=, most sites ?q=)
         for h in webHosts.prefix(4) {
-            if let u = URL(string: "https://\(h)/") { out.append(InjectTarget(base: u, params: ["s", "q", "search", "redirect", "next", "url"], source: "the home page of \(h)")) }
+            if let u = URL(string: ctx.origin(h) + "/") { out.append(InjectTarget(base: u, params: ["s", "q", "search", "redirect", "next", "url"], source: "the home page of \(h)", guessed: true)) }
         }
         var seen = Set<String>()
         return out.filter { seen.insert($0.base.absoluteString).inserted }
@@ -71,6 +77,14 @@ extension Attacks {
         var parts = ["\(Attacks.encode(nameOverride ?? param))=\(raw ? value : Attacks.encode(value))"]
         for p in t.params where p != param { parts.append("\(Attacks.encode(p))=1") }
         return URL(string: t.base.absoluteString + "?" + parts.prefix(6).joined(separator: "&"))
+    }
+
+    /// True only when a Location header really sends the browser to `host` (not just mentions it in a parameter).
+    static func redirectsTo(_ loc: String, _ host: String) -> Bool {
+        let l = loc.trimmingCharacters(in: .whitespaces).lowercased()
+        if l.hasPrefix("//\(host)") || l.hasPrefix("https:\\\\\(host)") || l.hasPrefix("http:\\\\\(host)") || l.hasPrefix("/\\\(host)") { return true }
+        guard let u = URL(string: l.hasPrefix("//") ? "https:" + l : l), let h = u.host else { return false }
+        return h == host || h.hasSuffix("." + host)
     }
 
     static func isHTML(_ r: HTTPResult) -> Bool { (r.headers["content-type"] ?? "").lowercased().contains("text/html") }
@@ -101,8 +115,19 @@ extension Attacks {
             return
         }
         let box = Box()
-        let cap = 450
-        await forEachConcurrently(Array(targets.prefix(24)), limit: 3) { [self] t in
+        let cap = 1200
+        // Highest-value parameters first: redirects, URLs and files, then IDs and search.
+        func rank(_ p: String) -> Int {
+            let n = p.lowercased()
+            if n.range(of: #"^(redirect|next|url|return|to|dest|goto|target|callback|continue)"#, options: .regularExpression) != nil { return 0 }
+            if n.range(of: #"url|uri|file|path|template|include|src|fetch|proxy|webhook"#, options: .regularExpression) != nil { return 1 }
+            if n.range(of: #"^(q|s|search|query|id|filter|sort|name|email|user)"#, options: .regularExpression) != nil { return 2 }
+            return 3
+        }
+        let ordered = targets.map { t -> InjectTarget in var t = t; t.params.sort { rank($0) < rank($1) }; return t }
+            .sorted { ($0.guessed ? 1 : 0, rank($0.params.first ?? "z"), $0.source == "route pieces joined as your code does" ? 1 : 0)
+                    < ($1.guessed ? 1 : 0, rank($1.params.first ?? "z"), $1.source == "route pieces joined as your code does" ? 1 : 0) }
+        await forEachConcurrently(Array(ordered.prefix(60)), limit: 3) { [self] t in
             for p in t.params.prefix(8) where !r.cancelled {
                 guard box.take(cap: cap) else { return }
                 box.mark("\(t.base.host ?? "")\(t.base.path)?\(p)")
@@ -126,6 +151,9 @@ extension Attacks {
         }
         let benign = "\(Int.random(in: 1000...9999))"
         guard let base1 = await get(injURL(t, p, benign)), let st = base1.status, st < 500 else { return }
+        // Guessed or joined routes that don't exist aren't worth probing; routes your code references are, even when
+        // they answer 404 for a made-up value (file and lookup endpoints often do).
+        if (st == 404 || st == 405) && (t.guessed || t.source == "route pieces joined as your code does") { return }
         let baseText = base1.text
         let steps = [PathStep("Found in", t.source), PathStep("Parameter", "\(t.base.host ?? "")\(where_)")]
         func found(_ id: String, _ title: String, _ sev: Severity, _ ev: String, _ fix: String, _ step: PathStep, refs: [String] = []) {
@@ -229,11 +257,15 @@ extension Attacks {
         }
 
         // 6. Open redirect + CRLF header injection - on redirect-like parameters.
-        if name.range(of: #"^(redirect|redirect_?ur[il]|next|url|return|return_?to|returnurl|continue|dest|destination|goto|r|u|target|callback|forward)$"#, options: .regularExpression) != nil {
+        if name.range(of: #"^(redirect|redirect_?ur[il]|next|url|return|return_?to|returnurl|continue|dest|destination|goto|to|r|u|target|callback|forward|link)$"#, options: .regularExpression) != nil {
             let marker = "ds\(Int.random(in: 10000...99999))"
-            for v in ["https://example.org/\(marker)", "//example.org/\(marker)", "https:\\\\example.org/\(marker)"] {
+            // Plain, protocol-relative, backslash, then allow-list bypasses that embed a URL your code already trusts.
+            var tries = ["https://example.org/\(marker)", "//example.org/\(marker)", "https:\\\\example.org/\(marker)"]
+            let trusted = ctx.locked { (ctx.examples[p] ?? []) + ctx.externals }
+            for legit in trusted.prefix(4) { tries += ["https://example.org/\(marker)?\(legit)", "https://example.org/\(marker)#\(legit)"] }
+            for v in tries {
                 guard let s = await get(injURL(t, p, v)) else { break }
-                if let st = s.status, (300...399).contains(st), let loc = s.headers["location"], loc.contains("example.org") {
+                if let st = s.status, (300...399).contains(st), let loc = s.headers["location"], Attacks.redirectsTo(loc, "example.org") {
                     found("attack.inject.redirect", "Open redirect via \(where_)", .medium,
                           "\(v) → HTTP \(st), Location: \(loc.prefix(80))",
                           "Only redirect to relative paths or an allow-list of your own hosts. On sign-in flows this leaks tokens and codes to attacker sites.",
@@ -269,7 +301,7 @@ extension Attacks {
     func hostHeaderPoisoning(box: Box, cap: Int) async {
         let hosts = ctx.locked { ctx.hosts.values.filter { $0.status == 200 }.map { $0.name } }.sorted().prefix(6)
         for h in hosts {
-            guard box.take(cap: cap), let u = URL(string: "https://\(h)/?cb=\(Int.random(in: 100000...999999))") else { return }
+            guard box.take(cap: cap), let u = URL(string: "\(ctx.origin(h))/?cb=\(Int.random(in: 100000...999999))") else { return }
             let evil = "ds\(Int.random(in: 10000...99999)).example.org"
             let res = await http.fetch(u, headers: ["X-Forwarded-Host": evil, "X-Host": evil, "X-Forwarded-Server": evil], timeout: 10)
             box.mark("\(h) Host header")

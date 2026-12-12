@@ -29,7 +29,9 @@ extension Attacks {
         var found: [(String, String, Bool)] = []
         for h in hosts {
             for (suffix, label, marker) in panels where budget() {
-                guard let u = URL(string: "https://\(h)\(suffix)") else { continue }
+                let o = ctx.origin(h)
+                if suffix.hasPrefix(":") && o != "https://\(h)" { continue }   // custom origin: alternate ports don't apply
+                guard let u = URL(string: (suffix.hasPrefix(":") ? "https://\(h)" : o) + suffix) else { continue }
                 let res = await http.fetch(u, timeout: 7)
                 guard let st = res.status else { continue }
                 let basicRealm = (res.headers["www-authenticate"] ?? "").range(of: marker, options: .regularExpression) != nil
@@ -39,7 +41,7 @@ extension Attacks {
             }
         }
         // Hosts flagged as login pages during discovery (webmail., login., …)
-        let flagged = ctx.locked { ctx.hosts.values.filter { $0.login == true }.map { "https://\($0.name)/" } }
+        let flagged = ctx.locked { ctx.hosts.values.filter { $0.login == true }.map { $0.name } }.map { ctx.origin($0) + "/" }
         for f in flagged where !found.contains(where: { $0.0.hasPrefix(f) }) { found.append((f, "Login page", false)) }
         for (url, label, _) in found {
             let admin = !["Webmail", "Login page"].contains(label)
@@ -67,7 +69,7 @@ extension Attacks {
                       "Found \(candidates.count) AI-looking endpoint(s); probing them is off (project settings → Test AI endpoints - costs a few tokens)")
             return
         }
-        let bases = apiBases() + ctx.locked { ctx.hosts.values.filter { $0.status == 200 }.map { "https://\($0.name)" } }.sorted().prefix(2)
+        let bases = apiBases() + ctx.locked { ctx.hosts.values.filter { $0.status == 200 }.map { $0.name } }.sorted().prefix(2).map { ctx.origin($0) }
         var tested = 0, open = 0
         for p in candidates.prefix(4) {
             for b in bases.prefix(3) {
@@ -124,16 +126,16 @@ extension Attacks {
         let hosts = ctx.locked { ctx.hosts.values.filter { $0.status == 200 }.map { $0.name } }.sorted().prefix(4)
         for h in hosts where budget() {
             let cb = "dscb\(Int.random(in: 100000...999999))"
-            guard let u = URL(string: "https://\(h)/?\(cb)=1") else { continue }
+            guard let u = URL(string: "\(ctx.origin(h))/?\(cb)=1") else { continue }
             let normal = await http.fetch(u, timeout: 10)
             guard normal.status == 200 else { continue }
-            guard let u2 = URL(string: "https://\(h)/?\(cb)=2") else { continue }
+            guard let u2 = URL(string: "\(ctx.origin(h))/?\(cb)=2") else { continue }
             let poisoned = await http.fetch(u2, headers: ["X-Forwarded-Proto": "http", "X-Forwarded-Scheme": "http", "X-Forwarded-Port": "1"], timeout: 10)
             guard let ps = poisoned.status, ps != 200 else { continue }
             let replay = await http.fetch(u2, timeout: 10)   // same cache key, no headers
             let cached = replay.status == ps
             attack("attack.cache.unkeyed", cached ? "Cache poisoning: \(h) caches a response changed by a forwarded header" : "\(h) changes its response based on X-Forwarded-Proto/Scheme", cached ? .high : .low,
-                   "https://\(h)/",
+                   "\(ctx.origin(h))/",
                    ev: "Normal → 200; with X-Forwarded-Proto/Scheme: http → \(ps); same URL again without the header → \(replay.status.map(String.init) ?? "-")\(cached ? " (served from cache)" : "") - tested on a unique cache-buster URL only",
                    fix: "Make the CDN overwrite or strip X-Forwarded-* headers from clients, or include them in the cache key. Otherwise one request can make the cached home page redirect or break for every visitor.",
                    refs: ["https://portswigger.net/research/practical-web-cache-poisoning"],
@@ -148,7 +150,7 @@ extension Attacks {
             r.attempt("edge.smuggling", "-", .skipped, "Request smuggling probes only run against a staging copy (they can disturb other users' requests)")
             return
         }
-        let hosts = ctx.locked { ctx.hosts.values.filter { $0.status != nil }.map { $0.name } }.sorted().prefix(3)
+        let hosts = ctx.locked { ctx.hosts.values.filter { $0.status != nil && ctx.origins[$0.name] == nil }.map { $0.name } }.sorted().prefix(3)
         var found = 0
         for h in hosts {
             func req(_ headers: String, _ body: String) -> Data {
@@ -215,17 +217,17 @@ extension TestAccounts {
             let anon = await fetchAs(u, nil)
             guard anon.status == 401 || anon.status == 403 else { continue }
             let mine = await fetchAs(u, A)
-            guard mine.status == 200, A.ids.contains(where: { mine.text.contains($0) }) else { continue }
+            guard mine.status == 200, A.ids.contains(where: { TestAccounts.hasID(mine.text, $0) }) else { continue }
             let rnd = Int.random(in: 100000...999999)
             let trimmed = u.absoluteString.hasSuffix("/") ? String(u.absoluteString.dropLast()) : u.absoluteString
             for variant in ["\(trimmed)/ds\(rnd).css", "\(trimmed);ds\(rnd).css", "\(trimmed)%2Fds\(rnd).css"] {
                 guard let v = URL(string: variant) else { continue }
                 tried += 1
                 let withA = await fetchAs(v, A)
-                guard withA.status == 200, A.ids.contains(where: { withA.text.contains($0) }) else { continue }
+                guard withA.status == 200, A.ids.contains(where: { TestAccounts.hasID(withA.text, $0) }) else { continue }
                 try? await Task.sleep(nanoseconds: 800_000_000)
                 let stranger = await fetchAs(v, nil)
-                if stranger.status == 200, A.ids.contains(where: { stranger.text.contains($0) }) {
+                if stranger.status == 200, A.ids.contains(where: { TestAccounts.hasID(stranger.text, $0) }) {
                     a.attack("attack.cache.deception", "Web cache deception: a logged-in user's \(u.path) gets cached for strangers", .critical, variant,
                              ev: "Test user A opened \(variant) (it looks like a .css file); a request with no login then got A's data from the cache",
                              fix: "Cache only by content type/explicit rules, not file extension; send `Cache-Control: private, no-store` on every authenticated response; and return 404 for unknown path suffixes instead of the parent page.",

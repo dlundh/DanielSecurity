@@ -14,6 +14,9 @@ public enum SelfTest {
         out += jwtTests()
         out.append(compatTest())
         out += versionTests()
+        out.append(Result(name: "IDs: numeric IDs match only as JSON values (no substring false positives)",
+                          ok: TestAccounts.hasID(#"{"UserId":27,"x":1}"#, "27") && !TestAccounts.hasID(#"{"price":1.27,"t":"2026-12-27"}"#, "27")
+                            && TestAccounts.hasID(#"{"email":"bob@example.com"}"#, "bob@example.com"), detail: ""))
         out += workflowTests()
         if let server, let base = URL(string: server) { out += await injectionTests(base) }
         return out

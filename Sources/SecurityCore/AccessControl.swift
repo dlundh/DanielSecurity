@@ -61,6 +61,15 @@ extension Attacks {
 }
 
 extension TestAccounts {
+    /// Is `id` present as an actual value? Short or numeric IDs must appear as a JSON value ("id": 27),
+    /// so a 7 inside a timestamp or price doesn't count.
+    static func hasID(_ text: String, _ id: String) -> Bool {
+        guard id.count >= 2 else { return false }
+        if id.count >= 6 && id.range(of: #"^\d+$"#, options: .regularExpression) == nil { return text.contains(id) }
+        let e = NSRegularExpression.escapedPattern(for: id)
+        return text.range(of: #"[:\[,]\s*"?\#(e)"?\s*[,}\]]"#, options: .regularExpression) != nil
+    }
+
     func fetchAs(_ u: URL, _ s: Session?, method: String = "GET", body: Data? = nil) async -> HTTPResult {
         var headers: [String: String] = [:]
         if let s { headers["Authorization"] = "Bearer \(s.idToken.isEmpty ? s.access : s.idToken)" }
@@ -107,7 +116,9 @@ extension TestAccounts {
                 }
             }
             // The route returned user data, but gives the same answer with no login at all.
-            if anon.status == 200, !ra.body.isEmpty, anon.body == ra.body, B.ids.contains(where: { ra.text.contains($0) }) || A.ids.contains(where: { ra.text.contains($0) }) {
+            // User data, not public data: A and B get different answers, and A's answer carries A's identifiers.
+            if anon.status == 200, !ra.body.isEmpty, anon.body == ra.body, A.ids.contains(where: { TestAccounts.hasID(ra.text, $0) }),
+               (await fetchAs(u, B)).body != ra.body {
                 ignoresLogin += 1
                 a.attack("attack.authz.ignores_login", "\(path) returns user data whether or not you're logged in", .high, u.absoluteString,
                          ev: "Anonymous and test user A got the identical response, and it contains a user's identifiers",
@@ -170,5 +181,40 @@ extension TestAccounts {
         }
         a.r.attempt("authz.mass_assignment", "\(profileRoutes.count) profile routes", tried > 0 ? .blocked : .skipped,
                     tried > 0 ? "Extra privileged fields were ignored or rejected" : "No editable profile route found")
+    }
+}
+
+extension TestAccounts {
+    /// Sign up with extra privileged fields. Creates an account, so staging only.
+    func registrationMassAssignment() async {
+        guard a.cfg.environment == .staging else { return }
+        let routes = a.ctx.locked { Array(a.ctx.paths.keys) }
+            .filter { $0.range(of: #"(?i)/(users|register|signup|sign-up|accounts)/?$"#, options: .regularExpression) != nil }
+        guard !routes.isEmpty else { return }
+        for base in a.apiBases().prefix(3) {
+            for p in routes.prefix(3) {
+                guard let u = URL(string: base + p), a.budget() else { continue }
+                let n = Int.random(in: 100000...999999), pw = "Ds-Test-Passw0rd!\(n)"
+                let body: J = ["email": "ds.mass.\(n)@example.com", "username": "dsmass\(n)", "name": "DS Mass \(n)",
+                               "password": pw, "passwordRepeat": pw, "confirmPassword": pw, "password_confirmation": pw,
+                               "role": "admin", "isAdmin": true, "admin": true, "roles": ["admin"], "groups": ["admin"]]
+                guard let data = try? JSONSerialization.data(withJSONObject: body) else { continue }
+                let res = await fetchAs(u, nil, method: "POST", body: data)
+                guard let st = res.status, (200...299).contains(st), let j = parseJSON(res.text) else { continue }
+                let flat = "\(j)".lowercased()
+                let granted = flat.contains("role = admin") || flat.contains("\"role\":\"admin\"") || flat.contains("isadmin = 1") || flat.contains("admin = 1")
+                    || res.text.range(of: #"(?i)"role"\s*:\s*"admin"|"isAdmin"\s*:\s*true"#, options: .regularExpression) != nil
+                a.r.attempt("authz.mass_assignment.signup", u.path, granted ? .worked : .blocked,
+                            granted ? "Sign-up accepted role=admin" : "Sign-up ignored the privileged fields")
+                if granted {
+                    a.attack("attack.authz.mass_assignment", "Anyone can sign up as an admin via \(u.path)", .critical, u.absoluteString,
+                             ev: "POST \(u.path) with \"role\":\"admin\" created an account whose response shows the admin role (staging)",
+                             fix: "Bind sign-up bodies to an allow-list (email, password, name) and set roles server-side only.",
+                             refs: ["https://owasp.org/API-Security/editions/2023/en/0xa3-broken-object-property-level-authorization/"],
+                             path: [PathStep("Sign up", "with role=admin in the body"), PathStep("The server saves it", "admin from the first request")])
+                    return
+                }
+            }
+        }
     }
 }

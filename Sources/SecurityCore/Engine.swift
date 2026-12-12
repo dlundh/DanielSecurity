@@ -75,7 +75,7 @@ public enum ScanEngine {
                 }
                 surface = ctx.surface
                 reconLevel = cfg.active ? (cfg.level == .testAccounts ? "testAccounts" : "safe") : "passive"
-                discoveredSites = surface?.hosts.filter { ($0.status ?? 0) >= 200 && ($0.status ?? 0) < 400 }.map { "https://\($0.name)" } ?? []
+                discoveredSites = surface?.hosts.filter { ($0.status ?? 0) >= 200 && ($0.status ?? 0) < 400 }.map { ctx.origin($0.name) } ?? []
             case "aws":
                 if let cli = AWSCLI(profile: project.aws.profile) {
                     await AWSScanner(reporter: r, cli: cli, regions: project.aws.regions).run(from: a, to: b)

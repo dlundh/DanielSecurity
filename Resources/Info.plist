@@ -17,5 +17,11 @@
     <key>NSDesktopFolderUsageDescription</key><string>DanielSecurity reads the app builds and source folders you add to a project.</string>
     <key>NSDocumentsFolderUsageDescription</key><string>DanielSecurity reads the app builds and source folders you add to a project.</string>
     <key>NSDownloadsFolderUsageDescription</key><string>DanielSecurity reads the app builds and source folders you add to a project.</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<!-- A security scanner must be able to talk plain HTTP (redirect checks, staging targets). -->
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+	</dict>
 </dict>
 </plist>

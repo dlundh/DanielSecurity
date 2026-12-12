@@ -345,7 +345,10 @@ final class WebScanner: @unchecked Sendable {
     // MARK: Exposed files
 
     /// (path, what it means, severity, content markers). Entries whose content is HTML by nature are listed in `htmlPages`.
-    static let htmlPages: Set<String> = ["/phpinfo.php", "/info.php", "/server-status", "/phpmyadmin/", "/swagger-ui.html", "/debug"]
+    static let htmlPages: Set<String> = ["/phpinfo.php", "/info.php", "/server-status", "/phpmyadmin/", "/swagger-ui.html", "/debug",
+                                         "/ftp/", "/ftp", "/api-docs", "/api-docs/", "/swagger/", "/encryptionkeys/", "/support/logs", "/backup/", "/backups/",
+                                         "/logs/", "/uploads/", "/files/", "/admin/", "/.git/"]
+    static let dirListing = ["Index of /", "listing directory", "Directory listing for", "<title>Index of"]
     static let sensitivePaths: [(String, String, Severity, [String])] = [
         ("/.env", "Environment file with secrets", .critical, ["="]),
         ("/.env.production", "Environment file with secrets", .critical, ["="]),
@@ -375,6 +378,24 @@ final class WebScanner: @unchecked Sendable {
         ("/debug", "Debug endpoint", .medium, ["debug", "stack", "trace"]),
         ("/wp-json/wp/v2/users", "WordPress user list exposed (usernames for brute force)", .medium, ["\"slug\""]),
         ("/xmlrpc.php", "WordPress XML-RPC enabled (brute-force amplification)", .low, ["XML-RPC"]),
+        ("/.env.local", "Environment file with secrets", .critical, ["="]),
+        ("/.env.development", "Environment file with secrets", .critical, ["="]),
+        ("/.git/", "Git repository directory listing", .critical, WebScanner.dirListing),
+        ("/ftp/", "Directory listing of /ftp (documents, backups)", .high, WebScanner.dirListing),
+        ("/backup/", "Directory listing of backups", .high, WebScanner.dirListing),
+        ("/backups/", "Directory listing of backups", .high, WebScanner.dirListing),
+        ("/logs/", "Directory listing of logs", .high, WebScanner.dirListing),
+        ("/support/logs", "Server log files exposed", .high, WebScanner.dirListing + ["access.log", ".log"]),
+        ("/encryptionkeys/", "Directory listing of encryption keys", .critical, WebScanner.dirListing),
+        ("/uploads/", "Directory listing of uploads", .medium, WebScanner.dirListing),
+        ("/files/", "Directory listing of files", .medium, WebScanner.dirListing),
+        ("/metrics", "Prometheus metrics exposed (internal state, sometimes secrets)", .medium, ["# HELP", "# TYPE"]),
+        ("/api-docs", "API documentation exposed (maps every endpoint for attackers)", .low, ["swagger", "openapi", "redoc"]),
+        ("/api-docs/", "API documentation exposed (maps every endpoint for attackers)", .low, ["swagger", "openapi", "redoc"]),
+        ("/v2/api-docs", "API documentation exposed", .low, ["swagger", "\"paths\""]),
+        ("/v3/api-docs", "API documentation exposed", .low, ["openapi", "\"paths\""]),
+        ("/package.json", "package.json exposed (exact dependency versions)", .low, ["\"dependencies\""]),
+        ("/composer.json", "composer.json exposed (exact dependency versions)", .low, ["\"require\""]),
         ("/.well-known/apple-app-site-association", "Universal Links (AASA)", .info, ["applinks"]),
         ("/robots.txt", "robots.txt", .info, ["Disallow"]),
         ("/.well-known/security.txt", "security.txt", .pass, ["Contact"]),

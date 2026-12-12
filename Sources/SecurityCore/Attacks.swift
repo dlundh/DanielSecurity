@@ -38,7 +38,7 @@ final class Attacks: @unchecked Sendable {
     func budget() -> Bool {
         lock.lock(); defer { lock.unlock() }
         requests += 1
-        return requests <= 600
+        return requests <= 1500
     }
 
     /// AWS CLI as an outsider: unsigned, or signed with credentials an outsider obtained. Never your profile.
@@ -375,9 +375,15 @@ final class Attacks: @unchecked Sendable {
     // MARK: APIs without login
 
     func apiBases() -> [String] {
+        // Dedicated API hosts first, then the sites themselves: many apps serve /api or /rest from the same origin.
+        let web = ctx.locked { ctx.hosts.values.filter { ($0.status ?? 0) >= 200 && ($0.status ?? 0) < 400 }.map { $0.name } }.sorted().prefix(4).map { ctx.origin($0) }
+        return apiHosts() + web.filter { !apiHosts().contains($0) }
+    }
+
+    func apiHosts() -> [String] {
         var bases = Set(ctx.all(.apiEndpoint).filter { $0.extra["websocket"] == nil }.map { $0.value })
         for h in ctx.locked({ Array(ctx.hosts.values) }) where h.status != nil && (h.name.hasPrefix("api") || h.services.contains("AWS Lambda / API Gateway")) {
-            bases.insert("https://\(h.name)")
+            bases.insert(ctx.origin(h.name))
         }
         return bases.sorted()
     }
@@ -389,6 +395,10 @@ final class Attacks: @unchecked Sendable {
                       "/admin", "/search", "/feed", "/posts", "/events", "/calendar", "/venues", "/artists", "/videos", "/tips", "/payments",
                       "/orders", "/notifications", "/messages", "/uploads", "/files", "/settings", "/stats", "/reports", "/export", "/debug"]
         let concrete = Array(Set(paths.keys.filter { !$0.contains("{") && !$0.contains(":") && !$0.contains("$") } + common)).sorted()
+        // Parent routes joined with fragments, the way the app's own code builds URLs at runtime
+        let parents = paths.keys.filter { !$0.contains("{") && !$0.contains("$") && $0.split(separator: "/").count >= 2 }.sorted().prefix(12)
+        let frags = ctx.locked { Array(ctx.fragments) }.sorted().prefix(20)
+        let combos = parents.flatMap { p in frags.map { p + $0 } }.filter { paths[$0] == nil }
         var requestsList: [(URL, String)] = []
         for b in apiBases() {
             requestsList.append((URL(string: b)!, b))
@@ -396,11 +406,14 @@ final class Attacks: @unchecked Sendable {
                 if let u = URL(string: b + p) { requestsList.append((u, paths[p] ?? "")) }
             }
         }
+        if let b = apiBases().first {
+            for c in combos.prefix(150) { if let u = URL(string: b + c) { requestsList.append((u, "route pieces joined as your code does")) } }
+        }
         // Same-origin API paths on your web hosts (routes the site's own JavaScript calls relative to itself)
         let mined = Set(paths.keys)
         for h in ctx.locked({ ctx.hosts.values.filter { $0.status == 200 }.map { $0.name } }).prefix(4) {
             for p in concrete.filter({ $0.hasPrefix("/api") || (mined.contains($0) && (paths[$0] ?? "").contains(h)) }).prefix(30) {
-                if let u = URL(string: "https://\(h)\(p)") { requestsList.append((u, paths[p] ?? "")) }
+                if let u = URL(string: ctx.origin(h) + p) { requestsList.append((u, paths[p] ?? "")) }
             }
         }
         final class Results: @unchecked Sendable {
@@ -416,7 +429,7 @@ final class Attacks: @unchecked Sendable {
         let forgedOK = Results()
         let adminBlocked = Results(), adminOpen = Results()
         let forged = Stealth.forgedAdminToken(sub: r.stealth?.identity ?? "danielsecurity")
-        await forEachConcurrently(Array(requestsList.prefix(260)), limit: 4) { [self] (u, source) in
+        await forEachConcurrently(Array(requestsList.prefix(420)), limit: 4) { [self] (u, source) in
             guard budget() else { return }
             let res = await http.fetch(u, timeout: 10)
             guard let st = res.status else { return }
@@ -440,6 +453,14 @@ final class Attacks: @unchecked Sendable {
         let pii: Set<String> = ["email", "phone", "phonenumber", "phone_number", "password", "passwordhash", "address", "dob", "birthdate",
                                 "lat", "lng", "latitude", "longitude", "token", "accesstoken", "refreshtoken", "ssn", "stripecustomerid", "devicetoken", "pushtoken"]
         for (url, source, records, keys) in results.open {
+            let p = URL(string: url)?.path ?? url
+            if p.range(of: #"(?i)/(admin|internal|config|configuration|management|debug)(/|$|-)"#, options: .regularExpression) != nil {
+                attack("attack.api.admin_anon", "Admin or configuration endpoint answers without login: \(p)", .high, url,
+                       ev: "\(records) record(s); fields: \(keys.sorted().prefix(10).joined(separator: ", "))",
+                       fix: "Require an admin role on every admin/configuration route; serve internal configuration only to your backend.",
+                       path: [PathStep("Found in", source), PathStep("GET \(p) (no login)", "200 - admin data")])
+                continue
+            }
             let hits = keys.filter { pii.contains($0.lowercased().replacingOccurrences(of: "_", with: "")) || pii.contains($0.lowercased()) }
             if !hits.isEmpty {
                 attack("attack.api.pii", "API returns personal data without login: \(URL(string: url)?.path ?? url)", .high, url,
@@ -466,14 +487,14 @@ final class Attacks: @unchecked Sendable {
                       results.protected == 0 ? "No login-protected route found to try a forged token on"
                         : forgedOK.protected > 0 ? "\(forgedOK.protected) of \(results.protected) protected routes accepted an unsigned token"
                         : "All \(results.protected) protected routes rejected an unsigned (alg=none) admin token")
-            let admin = requestsList.prefix(260).map { $0.0 }.filter { $0.path.lowercased().contains("admin") }
+            let admin = requestsList.prefix(420).map { $0.0 }.filter { $0.path.lowercased().contains("admin") }
             if !admin.isEmpty {
                 r.attempt("api.admin.anon", Set(admin.map { $0.path }).sorted().prefix(4).joined(separator: ", "),
                           adminOpen.protected > 0 ? .worked : adminBlocked.protected > 0 ? .blocked : .inconclusive,
                           "\(admin.count) admin URL(s) called without login: \(adminBlocked.protected) require login, \(adminOpen.protected) answered")
             }
         }
-        r.note("Recon: probed \(requestsList.prefix(260).count) API URLs: \(results.open.count) answer without login, \(results.protected) require auth")
+        r.note("Recon: probed \(requestsList.prefix(420).count) API URLs: \(results.open.count) answer without login, \(results.protected) require auth")
     }
 
     /// Field names and record count of a JSON response (values are never kept).
@@ -682,6 +703,12 @@ struct TestAccounts {
         let p = JWT.payload(s.idToken.isEmpty ? s.access : s.idToken) ?? [:]
         s.id = p.s("sub")
         for k in ["sub", "username", "cognito:username", "email", "preferred_username"] { if let v = p.str(k), !v.isEmpty { s.ids.insert(v) } }
+        // Some apps nest the user in the token (e.g. {"data": {"id": 7, "email": …}, "bid": 6})
+        for (k, v) in p where k != "iat" && k != "exp" && k != "nbf" {
+            if let d = v as? J { for kk in ["id", "email", "username", "userId"] { if let x = d[kk] { s.ids.insert("\(x)") } } }
+            else if k.range(of: #"(?i)^(uid|userid|user_id|bid|accountid|tenantid|id)$"#, options: .regularExpression) != nil { s.ids.insert("\(v)") }
+        }
+        s.ids = s.ids.filter { $0.count >= 1 && $0 != "0" }
         return s
     }
 
@@ -797,8 +824,10 @@ struct TestAccounts {
             guard asA.status == 200 else { continue }
             let text = asA.text
             let asB = await get(u, B)
-            let leaked = bOnly.contains { text.contains($0) }
-            if leaked || (asB.status == 200 && asB.body == asA.body && !asA.body.isEmpty) {
+            // B's data came back to A only if one of B's own identifiers is in the response as a real value
+            let leaked = bOnly.contains { TestAccounts.hasID(text, $0) } && !A.ids.contains { TestAccounts.hasID(text, $0) && !B.ids.contains($0) }
+            _ = asB
+            if leaked {
                 leaks += 1
                 a.attack("attack.api.bola", "User A can read user B's data at \(template)", .critical, urlString,
                          ev: "Request for B's object with A's token returned 200 with B's data (\(Attacks.shape((try? JSONSerialization.jsonObject(with: asA.body)) ?? [:]).0.sorted().prefix(8).joined(separator: ", ")))",
@@ -823,6 +852,7 @@ struct TestAccounts {
         await accessMatrix(A: A, B: B, urls: Array(concrete.prefix(80)))
         predictableIDs(A: A, B: B)
         await massAssignment(A: A, urls: Array(concrete.prefix(80)))
+        await registrationMassAssignment()
         await cacheDeception(A: A, urls: Array(concrete.prefix(80)))
         await raceConditions(A: A)
         await tokenAttacks(A: A, urls: Array(concrete.prefix(80)))   // last: ends by signing test user A out

@@ -203,7 +203,7 @@ extension Attacks {
         var gated = 0, bypassed = 0
         for h in hosts {
             for p in paths where budget() {
-                guard let u = URL(string: "https://\(h)\(p)") else { continue }
+                guard let u = URL(string: ctx.origin(h) + p) else { continue }
                 let (isGated, hit) = await middlewareProbe(u)
                 if isGated { gated += 1 }
                 guard let (val, st, s2, loc) = hit else { continue }

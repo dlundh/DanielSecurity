@@ -29,11 +29,20 @@ final class ReconContext: @unchecked Sendable {
     private(set) var paths: [String: String] = [:]     // API path -> where seen
     private(set) var params: [String: Set<String>] = [:]  // path or absolute URL (no query) -> query parameter names seen
     private(set) var versions: [String: SoftwareVersion] = [:]  // "product|host" -> detected version
+    private(set) var origins: [String: String] = [:]   // host -> scheme://host[:port] when not plain https
     let domains: [String]
 
     init(domains: [String]) { self.domains = domains.map { $0.lowercased() } }
 
     func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
+
+    /// How to reach a host: https://host unless a configured URL said otherwise (http, custom port).
+    func origin(_ host: String) -> String { locked { origins[host] } ?? "https://\(host)" }
+    func setOrigin(_ url: URL) {
+        guard let h = url.host?.lowercased(), let scheme = url.scheme, scheme != "https" || url.port != nil else { return }
+        locked { origins[h] = "\(scheme)://\(h)" + (url.port.map { ":\($0)" } ?? "") }
+    }
+    static func origin(of u: URL) -> String { "\(u.scheme ?? "https")://\(u.host ?? "")" + (u.port.map { ":\($0)" } ?? "") }
 
     func owns(_ host: String) -> Bool {
         let h = host.lowercased()
@@ -43,7 +52,7 @@ final class ReconContext: @unchecked Sendable {
     @discardableResult
     func addHost(_ name: String, source: String) -> Bool {
         let n = name.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ". "))
-        guard !n.isEmpty, !n.contains("*"), n.contains(".") else { return false }
+        guard !n.isEmpty, !n.contains("*"), n.contains(".") || n == "localhost" else { return false }
         return locked {
             if hosts[n] != nil { return false }
             hosts[n] = Surface.Host(name: n, source: source)
@@ -71,6 +80,12 @@ final class ReconContext: @unchecked Sendable {
         guard v.range(of: #"^\d+(\.\d+){0,3}"#, options: .regularExpression) != nil else { return }
         locked { versions["\(product)|\(host)"] = SoftwareVersion(product: product, version: v, host: host, source: source) }
     }
+    private(set) var externals: [String] = []
+    private(set) var examples: [String: [String]] = [:]     // parameter name -> example URL values the app itself uses
+    func addExample(_ name: String, _ v: String) { locked { if (examples[name]?.count ?? 0) < 5, !(examples[name] ?? []).contains(v) { examples[name, default: []].append(v) } } }
+    private(set) var fragments: Set<String> = []        // single-segment route pieces ("/search") joined at runtime to parents
+    func addFragment(_ f: String) { locked { if fragments.count < 80 { fragments.insert(f) } } }
+    func addExternal(_ url: String) { locked { if externals.count < 60 && !externals.contains(url) { externals.append(url) } } }
     func addParams(_ key: String, _ names: [String]) {
         let clean = names.filter { $0.range(of: #"^[A-Za-z_][A-Za-z0-9_\-\[\].]{0,40}$"#, options: .regularExpression) != nil }
         guard !clean.isEmpty else { return }
@@ -199,20 +214,38 @@ enum Extract {
             guard let u = URL(string: url), let h = u.host, ctx.owns(h) else { return }
             ctx.addHost(h, source: "Referenced in \(source)")
             if h.hasPrefix("api.") || h.contains(".api.") || u.path.hasPrefix("/api") || u.path.matches(#"^/v\d"#) {
-                ctx.add(Found(kind: .apiEndpoint, value: "https://\(h)", source: source))
+                ctx.add(Found(kind: .apiEndpoint, value: ReconContext.origin(of: u), source: source))
                 if u.path.count > 1 { ctx.addPath(u.path, source: source) }
             }
         }
         // Query parameters: absolute URLs on your hosts, relative paths, and URLSearchParams / form fields
         each(#"https?://([a-z0-9][a-z0-9.\-]+\.[a-z]{2,})(/[A-Za-z0-9_\-./]*)\?([A-Za-z0-9_\-=&%.\[\]]{1,300})"#, .caseInsensitive) { url, _ in
             guard let u = URLComponents(string: url), let h = u.host, ctx.owns(h) else { return }
-            ctx.addParams("https://\(h)\(u.path.isEmpty ? "/" : u.path)", (u.queryItems ?? []).map { $0.name })
+            ctx.addParams("\(u.scheme ?? "https")://\(h)\(u.port.map { ":\($0)" } ?? "")\(u.path.isEmpty ? "/" : u.path)", (u.queryItems ?? []).map { $0.name })
         }
-        each(#"["'`](/[A-Za-z0-9_\-./]{1,100})\?([A-Za-z0-9_\-]+)="#) { m, _ in
-            if let p = m.firstMatch(#"(?<=["'`])/[A-Za-z0-9_\-./]+"#), let n = m.firstMatch(#"(?<=\?)[A-Za-z0-9_\-]+"#) { ctx.addParams(p, [n]) }
+        each(#"[}"'`]\.?(/[A-Za-z0-9_\-./]{1,100})\?([A-Za-z0-9_\-]+)=([^"'`&\s$]{0,200})"#) { m, _ in
+            if let p = m.firstMatch(#"(?<=[}"'`]|["'`]\.)/[A-Za-z0-9_\-./]+"#), let n = m.firstMatch(#"(?<=\?)[A-Za-z0-9_\-]+"#) {
+                ctx.addParams(p, [n])
+                if p.split(separator: "/").count == 1 { ctx.addFragment(p) }
+                // Example values the app itself uses (e.g. its trusted redirect targets)
+                if let v = m.firstMatch(#"(?<=\#(n)=)[^"'`&\s$]{4,200}"#), v.hasPrefix("http") { ctx.addExample(n, v) }
+            }
+        }
+        // Route fragments that code concatenates onto a parent ("/rest/admin" + "/application-configuration")
+        var routeAt: [(Int, String)] = []
+        each(#"[}"'`]\.?(/(?:api|v\d+|rest|admin|internal|b2b|users?|account|accounts|orders?|payments?)(?:/[A-Za-z0-9_\-]+)*)["'`]"#, group: 1) { p, loc in routeAt.append((loc, p)) }
+        each(#"(?:\+\s*["'`]|\}["'`]?)(/[a-z][a-z0-9\-_]{2,40})(?=["'`?])"#, .caseInsensitive, group: 1) { f, loc in
+            ctx.addFragment(f)
+            if let parent = routeAt.last(where: { $0.0 < loc && loc - $0.0 < 4000 })?.1, !parent.hasSuffix(f) {
+                ctx.addPath(parent + f, source: source)
+            }
         }
         each(#"(?:searchParams\.(?:set|append|get)|URLSearchParams[^)]{0,40}\.(?:set|append))\(\s*["']([A-Za-z0-9_\-]{1,40})["']"#, group: 1) { n, _ in
             ctx.addParams("*", [n])
+        }
+        // Other sites' URLs your code trusts (used to test redirect allow-list bypasses)
+        each(#"https://([a-z0-9][a-z0-9.\-]+\.[a-z]{2,})(/[A-Za-z0-9_\-./]*)?"#, .caseInsensitive) { url, _ in
+            if let h = URL(string: url)?.host, !ctx.owns(h), !h.contains("w3.org"), !h.contains("schema.org") { ctx.addExternal(url) }
         }
         // OAuth / Cognito hosted-UI sign-in domains
         each(#"\b([a-z0-9][a-z0-9\-]{1,62}\.auth\.\#(region)\.amazoncognito\.com)\b"#, group: 1) { v, _ in
@@ -224,16 +257,16 @@ enum Extract {
         }
         // GET forms on your pages (search boxes, filters): their fields are parameters an attacker will try
         if text.contains("<form") {
-            let page = source.hasPrefix("HTML of ") ? "https://" + source.dropFirst("HTML of ".count) + "/" : nil
+            let page = source.hasPrefix("HTML of ") ? ctx.origin(String(source.dropFirst("HTML of ".count))) + "/" : nil
             for (form, _) in text.allMatches(#"(?is)<form\b[^>]*>.*?</form>"#).prefix(20) {
                 let method = (form.firstMatch(#"(?i)(?<=method=["'])\w+"#) ?? "get").lowercased()
                 guard method == "get" else { continue }
                 let names = form.allMatches(#"(?i)(?<=\bname=["'])[A-Za-z0-9_\-\[\]]+"#).map { $0.0 }
                 let action = form.firstMatch(#"(?i)(?<=action=["'])[^"']*"#) ?? ""
                 if action.hasPrefix("http"), let u = URL(string: action), let h = u.host, ctx.owns(h) {
-                    ctx.addParams("https://\(h)\(u.path.isEmpty ? "/" : u.path)", names)
+                    ctx.addParams("\(ReconContext.origin(of: u))\(u.path.isEmpty ? "/" : u.path)", names)
                 } else if action.hasPrefix("/") {
-                    if let page, let u = URL(string: page), let h = u.host { ctx.addParams("https://\(h)\(action.components(separatedBy: "?")[0])", names) }
+                    if let page, let u = URL(string: page), u.host != nil { ctx.addParams("\(ReconContext.origin(of: u))\(action.components(separatedBy: "?")[0])", names) }
                     else { ctx.addParams(action.components(separatedBy: "?")[0], names) }
                 } else if let page {
                     ctx.addParams(page, names)
@@ -241,7 +274,7 @@ enum Extract {
             }
         }
         // Relative API paths
-        each(#"["'`](/(?:api|v\d+|graphql|rest|auth|admin|users?|me|account|accounts|profile|internal|private|orders?|payments?|tips?|uploads?)(?:/[A-Za-z0-9_\-.{}:$]*)*)["'`]"#, group: 1) { p, _ in
+        each(#"[}"'`]\.?(/(?:api|v\d+|graphql|rest|auth|admin|users?|me|account|accounts|profile|internal|private|orders?|payments?|tips?|uploads?|file-upload|b2b|redirect|support|search|webhooks?|callback|oauth|login|logout|register|signup|reset|checkout|basket|cart)(?:/[A-Za-z0-9_\-.{}:$]*)*)(?:\?[A-Za-z0-9_\-=&]*)?["'`]"#, group: 1) { p, _ in
             guard !p.matches(#"\.(js|css|png|jpe?g|svg|gif|webp|woff2?|ico|map|html?)$"#), p.count < 120 else { return }
             ctx.addPath(p, source: source)
         }
@@ -311,7 +344,11 @@ final class Discovery: @unchecked Sendable {
             ctx.addHost(d, source: "Your domain")
             ctx.addHost("www." + d, source: "Your domain")
         }
-        for u in extraURLs { if let h = URL(string: u.contains("://") ? u : "https://" + u)?.host { ctx.addHost(h, source: "Configured URL") } }
+        for u in extraURLs {
+            guard let url = URL(string: u.contains("://") ? u : "https://" + u), let h = url.host else { continue }
+            ctx.addHost(h, source: "Configured URL")
+            ctx.setOrigin(url)
+        }
 
         if cfg.certificateLogs {
             r.stage("Attacker's view · certificate logs", p0)
@@ -379,8 +416,13 @@ final class Discovery: @unchecked Sendable {
     // DNS + IP ownership
     func resolveAll(_ ranges: CloudRanges) async {
         let names = ctx.locked { ctx.hosts.values.filter { $0.addresses.isEmpty && $0.cname.isEmpty && $0.provider.isEmpty }.map { $0.name } }
+        // localhost and IP literals don't resolve through DNS; they're reachable as they are.
+        for name in names where name == "localhost" || name.range(of: #"^\d+\.\d+\.\d+\.\d+$"#, options: .regularExpression) != nil {
+            ctx.updateHost(name) { $0.addresses = [name == "localhost" ? "127.0.0.1" : name] }
+        }
         guard let dig = Shell.which("dig") else { return }
-        await forEachConcurrently(names, limit: 8) { [self] name in
+        let dnsNames = names.filter { $0 != "localhost" && $0.range(of: #"^\d+\.\d+\.\d+\.\d+$"#, options: .regularExpression) == nil }
+        await forEachConcurrently(dnsNames, limit: 8) { [self] name in
             let cname = (await Shell.run(dig, ["+short", "+time=3", "+tries=1", "CNAME", name], timeout: 15)).out
                 .split(separator: "\n").first.map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: ".")) } ?? ""
             let ips = (await Shell.run(dig, ["+short", "+time=3", "+tries=1", "A", name], timeout: 15)).out
@@ -401,8 +443,9 @@ final class Discovery: @unchecked Sendable {
         let targets = ctx.locked { ctx.hosts.values.filter { !$0.addresses.isEmpty && $0.status == nil && $0.title != "(no web server)" }.map { $0.name } }
             .sorted().prefix(cfg.maxHosts)
         await forEachConcurrently(Array(targets), limit: 6) { [self] name in
-            var res = await http.fetch(URL(string: "https://\(name)/")!, timeout: 10)
-            if res.status == nil { res = await http.fetch(URL(string: "http://\(name)/")!, timeout: 8) }
+            let custom = ctx.locked { ctx.origins[name] } != nil
+            var res = await http.fetch(URL(string: ctx.origin(name) + "/")!, timeout: 10)
+            if res.status == nil && !custom { res = await http.fetch(URL(string: "http://\(name)/")!, timeout: 8) }
             ctx.updateHost(name) { h in
                 h.status = res.status
                 if res.status == nil { h.title = "(no web server)"; return }
@@ -424,7 +467,7 @@ final class Discovery: @unchecked Sendable {
     func mineJavaScript() async {
         let web = ctx.locked { ctx.hosts.values.filter { ($0.status ?? 0) == 200 || ($0.status ?? 0) == 304 }.map { $0.name } }.sorted().prefix(12)
         await forEachConcurrently(Array(web), limit: 3) { [self] host in
-            let base = URL(string: "https://\(host)/")!
+            let base = URL(string: ctx.origin(host) + "/")!
             let page = await http.fetch(base, timeout: 12)
             guard page.status == 200 else { return }
             let html = page.text
@@ -442,8 +485,9 @@ final class Discovery: @unchecked Sendable {
                 if seen.count > 30 { break }
                 let js = await http.fetch(u, timeout: 15)
                 guard js.status == 200, js.body.count < 6_000_000 else { continue }
-                Extract.run(js.text, source: "\(u.lastPathComponent) on \(host)", into: ctx)
-                for (product, version) in Versions.fromBundle(js.text) { ctx.addVersion(product, version, host: host, source: "\(u.lastPathComponent) on \(host)") }
+                let full = String(decoding: js.body, as: UTF8.self)   // whole bundle: routes often sit past the first few hundred KB
+                Extract.run(full, source: "\(u.lastPathComponent) on \(host)", into: ctx)
+                for (product, version) in Versions.fromBundle(full) { ctx.addVersion(product, version, host: host, source: "\(u.lastPathComponent) on \(host)") }
                 if mapsExposed.count < 3, var c = URLComponents(url: u, resolvingAgainstBaseURL: false) {
                     c.query = nil
                     c.path += ".map"
