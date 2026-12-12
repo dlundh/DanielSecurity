@@ -1,8 +1,8 @@
 # DanielSecurity
 
-A security scanner for macOS (14+), written in SwiftUI, that looks at my apps, websites and backends **the way an attacker does**. It starts from nothing but my domains and public app build, maps everything an outsider can find, then safely tries the things an attacker would. Every path that works is reported as an **attack path**, and the results become a fix plan a coding agent like Claude can work through.
+A security scanner for macOS (14+), written in SwiftUI, that looks at my apps, websites and backends **the way an attacker does**. It starts from nothing but my domains and public app build, maps everything an outsider can find, then safely tries the things an attacker would. It then tells the result as **attack scenarios**: step-by-step stories of how someone would get into an account, your data or your AWS account, with each step marked as working, blocked or untested, and the one fix that breaks the chain. The results become a fix plan a coding agent like Claude can work through.
 
-![DanielSecurity: projects sidebar, security score, filters and a prioritized list of findings](docs/screenshot.png)
+![DanielSecurity: attack scenarios for a demo app, each a numbered chain of steps marked works, blocked or untested, with the step to fix highlighted](docs/screenshot.png)
 
 <sub>Screenshot rendered from made-up demo data with `Scripts/readme_screenshot.sh`.</sub>
 
@@ -32,6 +32,27 @@ A security scanner for macOS (14+), written in SwiftUI, that looks at my apps, w
 - whether A can reach admin routes
 - whether A can rewrite its own privilege attributes (by writing back the same value)
 - what a logged-in user's AWS role can do
+
+**4. Tell it as attack scenarios.** The **How They Get In** tab turns everything above into the plans a real attacker would follow, one per goal:
+- use a key left in the app or site
+- get AWS keys from the app's guest access, or from an ordinary sign-up
+- act as anyone with a forged token
+- read another user's data, or reach admin functions
+- read the database or storage directly
+- join live WebSocket sessions
+- take over a subdomain
+- break in with passwords leaked elsewhere
+- phish users with email sent as your domain
+- intercept logins on shared Wi-Fi
+- hijack sessions through a script injection
+
+Every step is marked from evidence:
+- **Works:** the attacker gets through.
+- **If:** it needs something outside the scan, such as a victim's click or another bug.
+- **Blocked:** a defence held, with what the scan saw.
+- **Not tested:** with what to switch on to test it.
+
+The scenario's verdict follows from its steps: *Works now*, *Works if…*, *Blocked* or *Not tested*. The step that's cheapest to fix is marked **Break the chain here**. Where it's safe, a step also comes with a read-only command, so you can see it for yourself. Blocked scenarios stay listed too, so you can see which defences held. When the optional inside view is on, its findings fill in steps an outsider can't see, such as whether MFA or Cognito threat protection would stop a login.
 
 **Rules it follows:**
 - It never uses your own cloud credentials. Outsider calls run unsigned, or with credentials an outsider obtained.
@@ -72,7 +93,7 @@ Mark any finding as a **False positive** or **Accept risk**, with a reason. Deci
 
 ## Handing fixes to Claude
 
-**Export → Copy for Claude** (⇧⌘C) copies a ready-to-send prompt plus a fix plan built from the findings you've filtered to. Attack paths come first, each with the chain of steps that proves it, and the plan starts with a summary of what an attacker can see.
+**Export → Copy for Claude** (⇧⌘C) copies a ready-to-send prompt plus a fix plan built from the findings you've filtered to. The plan opens with **How an attacker gets in**: every working scenario step by step, with the fix that breaks it linked to its task. After that come what an attacker can see, then the tasks, with attack paths first. Each scenario card also has its own **Copy for Claude** button.
 - **Tasks:** numbered (SEC-001…), each with a priority, exact locations, the required fix and a "done when" re-scan check.
 - **Grouping:** by where the fix lives (app code, backend, cloud infrastructure, web config, DNS).
 - **Rules for the agent:**
@@ -100,6 +121,7 @@ The AWS checks need the AWS CLI (`brew install awscli`) configured with a profil
 APP=/Applications/DanielSecurity.app/Contents/MacOS/DanielSecurity
 $APP --list
 $APP --scan MyApp --export fixplan --out FIX_PLAN.md --fail-on high   # exits 1 if anything open is high or worse
+$APP --scenarios MyApp                                                  # how an attacker gets in, from the latest scan
 ```
 
 - `DANIELSECURITY_TOKEN_A` / `DANIELSECURITY_TOKEN_B` set the test accounts' tokens for the CLI, and `DANIELSECURITY_BEARER` sets a single test token for the endpoint checks. In the app, passwords and tokens are kept in your keychain.
@@ -107,7 +129,7 @@ $APP --scan MyApp --export fixplan --out FIX_PLAN.md --fail-on high   # exits 1 
 
 ## How it's built
 
-- `Sources/SecurityCore`: the scanning engine, Foundation only. `Recon.swift` handles discovery and fingerprinting, and `Attacks.swift` handles safe verification and the test-account checks. AWS checks shell out to the AWS CLI through a non-blocking process runner that caps how many run at once. HTTP checks use URLSession, TLS checks use the Security framework and `openssl s_client`, and DNS checks use `dig`.
+- `Sources/SecurityCore`: the scanning engine, Foundation only. `Recon.swift` handles discovery and fingerprinting, `Attacks.swift` handles safe verification and the test-account checks (recording every attempt, including the ones that are stopped), and `Scenarios.swift` turns a report into attack scenarios. AWS checks shell out to the AWS CLI through a non-blocking process runner that caps how many run at once. HTTP checks use URLSession, TLS checks use the Security framework and `openssl s_client`, and DNS checks use `dig`.
 - `Sources/DanielSecurity`: the SwiftUI app and the headless CLI.
 
 Data lives in `~/Library/Application Support/DanielSecurity`: `projects.json`, `decisions/` and `reports/`.

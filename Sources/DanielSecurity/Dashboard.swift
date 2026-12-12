@@ -43,6 +43,10 @@ struct ProjectDashboard: View {
                         FirstScan(project: project)
                     } else if model.dashboardTab == .surface {
                         SurfaceView(surface: report?.surface, scanning: live != nil)
+                    } else if model.dashboardTab == .scenarios {
+                        ScenariosView(scenarios: live != nil || report == nil ? [] : Scenarios.build(report!, project: project),
+                                      scanning: live != nil, hasRecon: report?.surface != nil)
+                            .id(report?.id ?? "")
                     } else {
                         findingsList
                     }

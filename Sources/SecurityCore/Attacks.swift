@@ -113,6 +113,8 @@ final class Attacks: @unchecked Sendable {
                 (live, detail) = await probe("https://slack.com/api/auth.test", ["Authorization": "Bearer \(f.value)"], okMarker: "\"ok\":true")
             default: break
             }
+            r.attempt("secret.use", "\(type) from \(f.source)", live == true ? .worked : live == false ? .blocked : .inconclusive,
+                      live == true ? "Provider accepted it: \(detail)" : live == false ? "Provider rejected it (revoked)" : "Couldn't test this key type automatically")
             if live == false && type != "JWT" {
                 attack("attack.secret.dead", "\(type) exposed in \(f.source) (no longer valid)", .low, f.source, ev: Secrets.mask(f.value),
                        fix: "It's revoked, but remove it from the code/history anyway so the next one doesn't end up there too.",
@@ -169,9 +171,11 @@ final class Attacks: @unchecked Sendable {
                 }
                 if err.contains("NotAuthorizedException") && err.lowercased().contains("signup is not permitted") {
                     signupOpen[pool] = false
+                    r.attempt("cognito.signup", pool, .blocked, "SignUp → 'SignUp is not permitted'")
                     attack("attack.cognito.signup_closed", "Self sign-up is closed on \(pool)", .pass, pool, path: base)
                 } else if j != nil || err.contains("InvalidPasswordException") || err.contains("UsernameExistsException") {
                     signupOpen[pool] = true
+                    r.attempt("cognito.signup", pool, .worked, j != nil ? "SignUp created a user" : "SignUp accepted by the pool")
                     attack("attack.cognito.signup_open", "Anyone can create an account in \(pool)", j != nil ? .medium : .info, pool,
                            ev: j != nil ? "The probe user \(probeUser) was CREATED with the password 'aaaaaa' - the pool's password policy is very weak. Delete this unconfirmed user."
                                         : "SignUp is accepted by the pool (the probe was stopped by the password policy).",
@@ -182,6 +186,7 @@ final class Attacks: @unchecked Sendable {
                     r.note("Recon: sign-up probe on \(client): \(err.prefix(140))")
                 }
             } else {
+                r.attempt("cognito.signup", pool, .skipped, "Only runs at the test-account level")
                 r.add(Finding("attack.cognito.signup_untested", "Whether anyone can sign up to \(pool) wasn't tested", .info, .exposure, resource: pool,
                               fix: "The only conclusive test could create a user, so it runs only in test-account mode. If your app has a public sign-up screen, assume anyone can get a logged-in token.",
                               path: base))
@@ -189,6 +194,9 @@ final class Attacks: @unchecked Sendable {
             // User enumeration: one login attempt for a user that cannot exist.
             let (_, e2) = await outsider(["cognito-idp", "initiate-auth", "--client-id", client, "--auth-flow", "USER_PASSWORD_AUTH",
                                           "--auth-parameters", "USERNAME=\(probeUser),PASSWORD=Not-A-Real-Password-1!"], region: region)
+            r.attempt("cognito.enum", pool, e2.contains("UserNotFoundException") ? .worked : e2.contains("NotAuthorizedException") ? .blocked : .inconclusive,
+                      e2.contains("UserNotFoundException") ? "Login for a made-up email → 'user does not exist'"
+                        : e2.contains("NotAuthorizedException") ? "Login for a made-up email → generic 'incorrect username or password'" : String(e2.prefix(120)))
             if e2.contains("UserNotFoundException") {
                 attack("attack.cognito.user_enum", "Attackers can check whether any email has an account (user enumeration)", .medium, pool,
                        ev: "Login for a made-up user returns UserNotFoundException instead of a generic error",
@@ -212,6 +220,7 @@ final class Attacks: @unchecked Sendable {
             let (idj, err) = await outsider(["cognito-identity", "get-id", "--identity-pool-id", f.value], region: region)
             guard let identity = idj?.str("IdentityId") else {
                 if err.contains("NotAuthorized") || err.lowercased().contains("unauthenticated") {
+                    r.attempt("identity.guest", f.value, .blocked, "GetId without login → '\(err.prefix(90))'")
                     attack("attack.identity.guest_off", "Guest (unauthenticated) AWS access is off for \(f.value)", .pass, f.value, path: base)
                 } else {
                     r.note("Recon: get-id for \(f.value): \(err.prefix(120))")
@@ -262,6 +271,8 @@ final class Attacks: @unchecked Sendable {
         if await ok(["appsync", "list-graphql-apis"]) != nil { can.append((.low, "list AppSync APIs")) }
         if await ok(["sns", "list-topics"]) != nil { can.append((.low, "list SNS topics")) }
 
+        r.attempt(idPrefix == "attack.identity.guest" ? "identity.guest" : "identity.authenticated", resource, .worked,
+                  "Got AWS keys as \(who); " + (can.isEmpty ? "no data access beyond identity calls" : "can " + can.map { $0.1 }.prefix(3).joined(separator: "; ")))
         let worst = can.map { $0.0 }.min() ?? .low
         let role = me.components(separatedBy: "assumed-role/").last?.components(separatedBy: "/").first ?? me
         let caps = can.map { $0.1 }
@@ -290,6 +301,9 @@ final class Attacks: @unchecked Sendable {
                 res = await http.fetch(u2, timeout: 10)
             }
             let base = [PathStep("Found in", b.source), PathStep("Bucket", b.value)]
+            r.attempt("s3.list", b.value, res.status == 200 && res.text.contains("<ListBucketResult") ? .worked
+                      : (res.status == 404 && res.text.contains("NoSuchBucket")) ? .worked : res.status == 403 ? .blocked : .inconclusive,
+                      res.status == 200 ? "Anonymous listing returned files" : res.status == 404 ? "Bucket name is unclaimed" : res.status == 403 ? "AccessDenied for anonymous listing" : "HTTP \(res.status.map(String.init) ?? "-")")
             if res.status == 200 && res.text.contains("<ListBucketResult") {
                 let keys = res.text.allMatches(#"(?<=<Key>)[^<]+"#).map { $0.0 }
                 attack("attack.s3.list", "Anyone can list the files in s3://\(b.value)", .high, b.value, ev: "e.g. " + keys.prefix(3).joined(separator: ", "),
@@ -321,12 +335,19 @@ final class Attacks: @unchecked Sendable {
             ("404 Web Site not found", "Azure", "Delete the DNS record or re-create the Azure resource."),
         ]
         await DNSChecks(reporter: r).takeoverOnly(hosts.map { $0.name })
+        var claimable: [String] = []
+        defer {
+            r.attempt("takeover", "\(hosts.count) subdomains with CNAMEs", hosts.isEmpty ? .skipped : claimable.isEmpty ? .blocked : .worked,
+                      claimable.isEmpty ? "None of the \(hosts.count) CNAME targets (\(Set(hosts.map { $0.provider }.filter { !$0.isEmpty }).sorted().joined(separator: ", "))) is unclaimed"
+                                        : "Unclaimed: " + claimable.joined(separator: ", "))
+        }
         for h in hosts.prefix(40) {
             guard budget() else { return }
             for scheme in ["https", "http"] {
                 let res = await http.fetch(URL(string: "\(scheme)://\(h.name)/")!, timeout: 8)
                 guard let _ = res.status else { continue }
                 if let sig = sigs.first(where: { res.text.contains($0.0) }) {
+                    claimable.append("\(h.name) (\(sig.1))")
                     attack("attack.takeover", "Subdomain \(h.name) can be taken over (\(sig.1))", .critical, h.name,
                            ev: "\(h.name) → \(h.cname); page says '\(sig.0)'", fix: sig.2,
                            refs: ["https://github.com/EdOverflow/can-i-take-over-xyz"],
@@ -361,9 +382,10 @@ final class Attacks: @unchecked Sendable {
                 if let u = URL(string: b + p) { requestsList.append((u, paths[p] ?? "")) }
             }
         }
-        // Same-origin API paths on your web hosts
+        // Same-origin API paths on your web hosts (routes the site's own JavaScript calls relative to itself)
+        let mined = Set(paths.keys)
         for h in ctx.locked({ ctx.hosts.values.filter { $0.status == 200 }.map { $0.name } }).prefix(4) {
-            for p in concrete.filter({ $0.hasPrefix("/api") }).prefix(30) {
+            for p in concrete.filter({ $0.hasPrefix("/api") || (mined.contains($0) && (paths[$0] ?? "").contains(h)) }).prefix(30) {
                 if let u = URL(string: "https://\(h)\(p)") { requestsList.append((u, paths[p] ?? "")) }
             }
         }
@@ -375,15 +397,19 @@ final class Attacks: @unchecked Sendable {
             func protect() { lock.lock(); protected += 1; lock.unlock() }
         }
         let results = Results()
+        let forgedOK = Results()
+        let adminBlocked = Results(), adminOpen = Results()
         let forged = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJkYW5pZWxzZWN1cml0eSIsImNvZ25pdG86Z3JvdXBzIjpbImFkbWluIl0sImV4cCI6NDEwMjQ0NDgwMH0."
         await forEachConcurrently(Array(requestsList.prefix(260)), limit: 4) { [self] (u, source) in
             guard budget() else { return }
             let res = await http.fetch(u, timeout: 10)
             guard let st = res.status else { return }
+            if u.path.lowercased().contains("admin") { st == 200 ? adminOpen.protect() : (st == 401 || st == 403) ? adminBlocked.protect() : () }
             if st == 401 || st == 403 {
                 results.protect()
                 let f = await http.fetch(u, headers: ["Authorization": "Bearer " + forged], timeout: 10)
                 if let s2 = f.status, s2 < 300, f.text != res.text {
+                    forgedOK.protect()
                     attack("attack.api.alg_none", "API accepts a forged, unsigned token: \(u.path.isEmpty ? u.host ?? "" : u.path)", .critical, u.absoluteString,
                            ev: "No token → \(st); forged alg=none token claiming admin → \(s2)",
                            fix: "Verify JWT signatures against the issuer's JWKS, pin RS256, and check iss/aud/exp/token_use (aws-jwt-verify / jose). Or use an API Gateway JWT/Cognito authorizer.",
@@ -409,6 +435,24 @@ final class Attacks: @unchecked Sendable {
                        ev: "\(records) records; fields: \(keys.sorted().prefix(10).joined(separator: ", "))",
                        fix: "Fine if this data is meant to be public (mark it Accepted). Otherwise add an authorizer.",
                        path: [PathStep("Found in", source), PathStep("GET (no login)", "200 with \(records) records")])
+            }
+        }
+        let probed = min(requestsList.count, 260)
+        let hostsList = Set(requestsList.compactMap { $0.0.host }).sorted()
+        if probed == 0 {
+            r.attempt("api.unauth", "-", .skipped, "No API endpoints were found in the app build or website code")
+        } else {
+            r.attempt("api.unauth", hostsList.joined(separator: ", "), results.open.isEmpty ? .blocked : .worked,
+                      "\(probed) URLs called without login: \(results.protected) require login, \(results.open.count) answered with data")
+            r.attempt("api.forged", hostsList.joined(separator: ", "), results.protected == 0 ? .inconclusive : forgedOK.protected > 0 ? .worked : .blocked,
+                      results.protected == 0 ? "No login-protected route found to try a forged token on"
+                        : forgedOK.protected > 0 ? "\(forgedOK.protected) of \(results.protected) protected routes accepted an unsigned token"
+                        : "All \(results.protected) protected routes rejected an unsigned (alg=none) admin token")
+            let admin = requestsList.prefix(260).map { $0.0 }.filter { $0.path.lowercased().contains("admin") }
+            if !admin.isEmpty {
+                r.attempt("api.admin.anon", Set(admin.map { $0.path }).sorted().prefix(4).joined(separator: ", "),
+                          adminOpen.protected > 0 ? .worked : adminBlocked.protected > 0 ? .blocked : .inconclusive,
+                          "\(admin.count) admin URL(s) called without login: \(adminBlocked.protected) require login, \(adminOpen.protected) answered")
             }
         }
         r.note("Recon: probed \(requestsList.prefix(260).count) API URLs: \(results.open.count) answer without login, \(results.protected) require auth")
@@ -439,6 +483,8 @@ final class Attacks: @unchecked Sendable {
             guard let url = URL(string: f.value) else { continue }
             let (ok, err) = await Attacks.websocketConnects(url)
             let base = [PathStep("Found in", f.source), PathStep("WebSocket API", f.value)]
+            r.attempt("ws.connect", f.value, ok ? .worked : (err.contains("401") || err.contains("403") || err.lowercased().contains("bad response")) ? .blocked : .inconclusive,
+                      ok ? "Connected with no token" : "Connection without a token refused")
             if ok {
                 attack("attack.ws.noauth", "WebSocket API accepts connections without login", .medium, f.value,
                        ev: "Connected and exchanged a ping with no token",
@@ -621,10 +667,12 @@ struct TestAccounts {
             return
         }
         guard var A = await login(a.secrets.userA, label: "A"), var B = await login(a.secrets.userB, label: "B") else {
+            a.r.attempt("testaccounts.login", "A, B", .inconclusive, "Couldn't sign in the test accounts")
             a.r.add(Finding("attack.testaccounts.login", "Couldn't sign in the test accounts", .info, .exposure,
                             fix: "If your app client only allows SRP sign-in, paste each test user's ID or access token instead of a password (tokens expire after ~1 hour)."))
             return
         }
+        a.r.attempt("testaccounts.login", "A, B", .worked, "Both test accounts signed in")
         // 1. Logged-in user -> AWS credentials (authenticated identity-pool role)
         for f in a.ctx.all(.identityPool).prefix(2) {
             guard let pool = a.ctx.all(.userPool).first?.value, !A.idToken.isEmpty else { break }
@@ -632,7 +680,10 @@ struct TestAccounts {
             let login = "cognito-idp.\(Attacks.region(of: pool)).amazonaws.com/\(pool)=\(A.idToken)"
             guard let id = await a.outsider(["cognito-identity", "get-id", "--identity-pool-id", f.value, "--logins", login], region: region).0?.str("IdentityId"),
                   let c = await a.outsider(["cognito-identity", "get-credentials-for-identity", "--identity-id", id, "--logins", login], region: region).0?.d("Credentials"),
-                  let key = c.str("AccessKeyId") else { continue }
+                  let key = c.str("AccessKeyId") else {
+                a.r.attempt("identity.authenticated", f.value, .blocked, "The identity pool gave no AWS keys for test user A's login")
+                continue
+            }
             let open = a.signupOpen[pool] == true
             await a.reportCredentials(AWSCreds(key: key, secret: c.s("SecretKey"), session: c.s("SessionToken")), region: region,
                                       who: open ? "any user who signs up" : "any logged-in user",
@@ -646,6 +697,7 @@ struct TestAccounts {
                 && attr.s("Name").hasPrefix("custom:") {
                 let (ok, err) = await a.outsider(["cognito-idp", "update-user-attributes", "--access-token", A.access,
                                                   "--user-attributes", "Name=\(attr.s("Name")),Value=\(attr.s("Value"))"], region: Attacks.region(of: pool))
+                a.r.attempt("cognito.attr", attr.s("Name"), ok != nil ? .worked : .blocked, ok != nil ? "User could rewrite it" : "Rejected")
                 if ok != nil {
                     a.attack("attack.cognito.writable_attr", "Users can change their own \(attr.s("Name"))", .critical, pool,
                              ev: "UpdateUserAttributes accepted a write to \(attr.s("Name")) using only the user's own token (the same value was written back)",
@@ -682,8 +734,16 @@ struct TestAccounts {
         }
         var concrete: [URL] = []
         for b in bases { for p in paths where !p.contains("{") && !p.contains("$") && !p.contains(":") { if let u = URL(string: b + p) { concrete.append(u) } } }
+        var adminTried = 0, adminOpen = 0
+        defer {
+            if adminTried > 0 {
+                a.r.attempt("api.admin.user", "\(adminTried) admin route(s)", adminOpen > 0 ? .worked : .blocked,
+                            adminOpen > 0 ? "\(adminOpen) admin route(s) answered an ordinary user" : "All \(adminTried) admin route(s) refused an ordinary user")
+            }
+        }
         for u in concrete.prefix(60) {
             let ra = await get(u, A), rb = await get(u, B)
+            if u.path.lowercased().contains("admin") { adminTried += 1; if ra.status == 200 { adminOpen += 1 } }
             if ra.status == 200 { harvest(ra.body, into: &A) }
             if rb.status == 200 { harvest(rb.body, into: &B) }
             if u.path.lowercased().contains("admin"), ra.status == 200 {
@@ -722,6 +782,12 @@ struct TestAccounts {
                          path: [PathStep("Log in as test user A", "ordinary account"), PathStep("Learn B's id", "from B's own responses"),
                                 PathStep("GET \(template) with B's id", "200 - B's data returned to A")])
             }
+        }
+        if tested > 0 {
+            a.r.attempt("api.bola", "\(tested) requests", leaks > 0 ? .worked : .blocked,
+                        leaks > 0 ? "\(leaks) route(s) returned B's data to A" : "\(tested) requests for B's objects with A's token were refused")
+        } else {
+            a.r.attempt("api.bola", "-", .skipped, "No object URLs to try")
         }
         if tested > 0 && leaks == 0 {
             a.attack("attack.api.bola_ok", "No cross-user data access found (\(tested) attempts)", .pass, bases.first ?? "", path: [PathStep("Tested", "\(tested) requests for B's objects using A's token")])

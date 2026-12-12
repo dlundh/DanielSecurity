@@ -14,7 +14,8 @@ enum Headless {
             print("""
             DanielSecurity
               --list                                   list projects
-              --scan <name> [--export fixplan|claude|json|report] [--out <file>] [--fail-on critical|high|medium|low]
+              --scan <name> [--export fixplan|claude|json|report|scenarios] [--out <file>] [--fail-on critical|high|medium|low]
+              --scenarios <name>                       how an attacker gets in, from the latest saved scan (no new scan)
             Env: DANIELSECURITY_BEARER  test-user access token (otherwise the one saved in the app's keychain entry is used)
             """)
             exit(0)
@@ -24,6 +25,14 @@ enum Headless {
                 let last = store.reports(for: p.id, limit: 1).first
                 print("\(p.name)\t\(p.kind.rawValue)\t\(p.enabledModules.joined(separator: ", "))\t\(last.map { "score \($0.score)" } ?? "never scanned")")
             }
+            exit(0)
+        }
+        if let name = value(args, "--scenarios") {
+            guard let p = projects.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }),
+                  let r = store.reports(for: p.id, limit: 1).first else {
+                FileHandle.standardError.write(Data("No saved scan for that project.\n".utf8)); exit(2)
+            }
+            print(Exporter.scenarios(Scenarios.build(r, project: p)).joined(separator: "\n"))
             exit(0)
         }
         guard let name = value(args, "--scan"),
@@ -54,12 +63,15 @@ enum Headless {
         store.saveReport(report)
         let c = report.counts()
         print("\n\(p.name): score \(report.score)/100  " + Severity.allCases.map { "\($0.rawValue)=\(c[$0] ?? 0)" }.joined(separator: "  "))
+        let sc = Scenarios.build(report, project: p)
+        print("Attack scenarios: " + Scenario.Verdict.allCases.map { v in "\(sc.filter { $0.verdict == v }.count) \(v.rawValue.lowercased())" }.joined(separator: ", "))
 
         if let kind = value(args, "--export") {
             let text: String = switch kind {
             case "json": Exporter.json(project: p.name, report: report, findings: report.findings)
             case "report": Exporter.report(project: p.name, report: report)
             case "claude": Exporter.claudePrompt(project: p.name, report: report, findings: report.findings)
+            case "scenarios": Exporter.scenarios(sc).joined(separator: "\n")
             default: Exporter.fixPlan(project: p.name, report: report, findings: report.findings)
             }
             if let out = value(args, "--out") {

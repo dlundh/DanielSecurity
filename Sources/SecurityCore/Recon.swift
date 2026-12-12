@@ -289,6 +289,16 @@ final class Discovery: @unchecked Sendable {
         await resolveAll(ranges)
         await probeAll()
         hostFindings()
+        var looked: [String] = []
+        if cfg.javascript { looked.append("website JavaScript") }
+        if cfg.appBuild && !ipaPath.trimmed.isEmpty { looked.append("the app build") }
+        if cfg.codeSearch && Shell.which("gh") != nil { looked.append("public GitHub code") }
+        if !looked.isEmpty {
+            let keys = ctx.all(.secret)
+            r.attempt("secret.search", looked.joined(separator: ", "), keys.isEmpty ? .blocked : .worked,
+                      keys.isEmpty ? "No secret keys found in \(looked.joined(separator: ", "))"
+                                   : "\(keys.count) key(s) found: " + keys.map { "\($0.extra["type"] ?? "secret") in \($0.source)" }.prefix(4).joined(separator: "; "))
+        }
         let s = ctx.surface
         note("\(s.hosts.count) hosts, \(s.artifacts.count) artifacts; stack: \(s.stack.joined(separator: ", "))")
     }
@@ -346,6 +356,10 @@ final class Discovery: @unchecked Sendable {
                 h.title = (res.text.firstMatch(#"(?is)(?<=<title>).{0,120}?(?=</title>)"#)?.trimmed ?? "")
                     .replacingOccurrences(of: "&amp;", with: "&").replacingOccurrences(of: "&#39;", with: "'")
                     .replacingOccurrences(of: "&quot;", with: "\"").replacingOccurrences(of: "&#x27;", with: "'")
+                let first = name.split(separator: ".").first.map(String.init) ?? ""
+                let pw = res.text.range(of: #"type\s*=\s*["']?password"#, options: [.regularExpression, .caseInsensitive]) != nil
+                let loginTitle = h.title.range(of: #"(?i)\b(log ?in|sign ?in|webmail|roundcube|horde|outlook web|plesk|cpanel|wp-login)\b"#, options: .regularExpression) != nil
+                h.login = pw || loginTitle || ["webmail", "login", "signin", "auth", "sso", "portal", "admin", "cpanel", "plesk"].contains(first)
                 for s in Fingerprint.services(headers: res.headers, body: res.text) where !h.services.contains(s) && s != h.provider { h.services.append(s) }
                 if h.services.contains("Cloudflare proxy") { h.services.removeAll { $0 == "Cloudflare" } }
             }

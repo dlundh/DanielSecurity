@@ -112,6 +112,7 @@ public struct Surface: Codable, Sendable {
         public var status: Int?
         public var title: String = ""
         public var source: String = ""            // seed, certificate logs, JavaScript, app build
+        public var login: Bool?                   // page has a password field / sign-in form
         public var id: String { name }
         public init(name: String, source: String) { self.name = name; self.source = source }
     }
@@ -130,6 +131,28 @@ public struct Surface: Codable, Sendable {
     public init() {}
 }
 
+// MARK: - What the attacker's view tried
+
+/// One thing the scan tried as an outsider, including the ones that were stopped.
+/// Scenarios use these to show where a chain is blocked, not just where it works.
+public struct Attempt: Codable, Hashable, Sendable {
+    public enum Outcome: String, Codable, Sendable { case worked, blocked, inconclusive, skipped }
+    public var area: String        // e.g. api.unauth, api.forged, identity.guest, cognito.signup, s3.list, takeover, ws, secret, testaccounts.login, api.bola, api.admin
+    public var target: String
+    public var outcome: Outcome
+    public var detail: String
+    public init(_ area: String, _ target: String, _ outcome: Outcome, _ detail: String) {
+        self.area = area; self.target = target; self.outcome = outcome; self.detail = detail
+    }
+}
+
+public struct ReconRun: Codable, Sendable {
+    /// "passive", "safe" or "testAccounts"
+    public var level: String
+    public var attempts: [Attempt]
+    public init(level: String, attempts: [Attempt]) { self.level = level; self.attempts = attempts }
+}
+
 // MARK: - Report
 
 public struct ScanReport: Codable, Identifiable, Sendable {
@@ -142,6 +165,7 @@ public struct ScanReport: Codable, Identifiable, Sendable {
     public var log: [String]
     public var cancelled = false
     public var surface: Surface?
+    public var recon: ReconRun?
 
     public var score: Int { Scoring.score(findings) }
 

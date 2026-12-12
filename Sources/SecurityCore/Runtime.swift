@@ -127,6 +127,7 @@ public final class Reporter: @unchecked Sendable {
     private let lock = NSLock()
     private var _findings: [Finding] = []
     private var _log: [String] = []
+    private var _attempts: [Attempt] = []
     private var _progress = 0.0
     private var _stage = "Starting"
     private var seen = Set<String>()
@@ -151,6 +152,12 @@ public final class Reporter: @unchecked Sendable {
         lock.unlock()
         if fresh { onChange?() }
     }
+
+    /// Record something the attacker's view tried (worked or not).
+    public func attempt(_ area: String, _ target: String, _ outcome: Attempt.Outcome, _ detail: String) {
+        lock.lock(); _attempts.append(Attempt(area, target, outcome, detail)); lock.unlock()
+    }
+    public var attempts: [Attempt] { lock.lock(); defer { lock.unlock() }; return _attempts }
 
     public func note(_ msg: String) {
         let ts = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)

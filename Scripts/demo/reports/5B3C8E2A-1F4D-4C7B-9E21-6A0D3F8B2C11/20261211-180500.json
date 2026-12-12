@@ -294,6 +294,71 @@
      "detail": "unclaimed GitHub Pages resource"
     }
    ]
+  },
+  {
+   "checkID": "attack.secret",
+   "title": "LIVE Stripe live secret key exposed to the public",
+   "severity": "critical",
+   "category": "Attack path",
+   "resource": "app build (WeatherNow)",
+   "evidence": "sk_live_51Hx\u20269Qa \u00b7 HTTP 200",
+   "remediation": "Revoke/rotate it at the provider now, then remove it from the client/repo (and git history). Anything shipped in an app, a website bundle or a public repo is readable by anyone. Call the provider from your backend instead.",
+   "refs": [],
+   "scope": "project",
+   "path": [
+    {
+     "label": "Found in",
+     "detail": "app build (WeatherNow)"
+    },
+    {
+     "label": "Validated",
+     "detail": "Provider accepted it: HTTP 200"
+    }
+   ]
+  },
+  {
+   "checkID": "attack.api.open",
+   "title": "API returns data without login: /v1/alerts",
+   "severity": "low",
+   "category": "Attack path",
+   "resource": "https://api.weathernow.example/v1/alerts",
+   "evidence": "12 records; fields: area, expires, headline, severity",
+   "remediation": "Fine if this data is meant to be public (mark it Accepted). Otherwise add an authorizer.",
+   "refs": [],
+   "scope": "project"
+  },
+  {
+   "checkID": "attack.cognito.signup_open",
+   "title": "Anyone can create an account in us-east-1_Ab12Cd34E",
+   "severity": "info",
+   "category": "Exposure",
+   "resource": "us-east-1_Ab12Cd34E",
+   "evidence": "SignUp is accepted by the pool (the probe was stopped by the password policy).",
+   "remediation": "",
+   "refs": [],
+   "scope": "project"
+  },
+  {
+   "checkID": "attack.cognito.no_enum",
+   "title": "Login errors don't reveal which accounts exist",
+   "severity": "pass",
+   "category": "Attack path",
+   "resource": "us-east-1_Ab12Cd34E",
+   "evidence": "",
+   "remediation": "",
+   "refs": [],
+   "scope": "project"
+  },
+  {
+   "checkID": "aws.cognito.threat_protection",
+   "title": "Cognito threat protection (compromised credentials, adaptive auth) off",
+   "severity": "low",
+   "category": "AWS",
+   "resource": "us-east-1 \u00b7 WeatherNowUsers (us-east-1_Ab12Cd34E)",
+   "evidence": "",
+   "remediation": "",
+   "refs": [],
+   "scope": "project"
   }
  ],
  "log": [],
@@ -313,7 +378,8 @@
     ],
     "status": 200,
     "title": "WeatherNow",
-    "source": "Your domain"
+    "source": "Your domain",
+    "login": true
    },
    {
     "name": "api.weathernow.example",
@@ -387,6 +453,21 @@
     "kind": "API path",
     "value": "/v1/alerts",
     "source": "main-3f9a.js on weathernow.example"
+   },
+   {
+    "kind": "Cognito app client",
+    "value": "4f8k2m9p1q7r3s5t6u0v",
+    "source": "app build (awsconfiguration.json)"
+   },
+   {
+    "kind": "API path",
+    "value": "/v1/admin/users",
+    "source": "app build (WeatherNow)"
+   },
+   {
+    "kind": "API path",
+    "value": "/v1/me",
+    "source": "main-3f9a.js on weathernow.example"
    }
   ],
   "stack": [
@@ -398,6 +479,95 @@
    "GitHub Pages",
    "Next.js",
    "nginx"
+  ]
+ },
+ "recon": {
+  "level": "testAccounts",
+  "attempts": [
+   {
+    "area": "secret.search",
+    "target": "website JavaScript, the app build, public GitHub code",
+    "outcome": "worked",
+    "detail": "1 key(s) found: Stripe live secret key in app build (WeatherNow)"
+   },
+   {
+    "area": "secret.use",
+    "target": "Stripe live secret key from app build (WeatherNow)",
+    "outcome": "worked",
+    "detail": "Provider accepted it: HTTP 200"
+   },
+   {
+    "area": "cognito.signup",
+    "target": "us-east-1_Ab12Cd34E",
+    "outcome": "worked",
+    "detail": "SignUp accepted by the pool"
+   },
+   {
+    "area": "cognito.enum",
+    "target": "us-east-1_Ab12Cd34E",
+    "outcome": "blocked",
+    "detail": "Login for a made-up email \u2192 generic 'incorrect username or password'"
+   },
+   {
+    "area": "identity.guest",
+    "target": "us-east-1:3f2a9c1e-5b7d-4e8f-9a1b-2c3d4e5f6a7b",
+    "outcome": "worked",
+    "detail": "Got AWS keys as anyone (no login); can read rows from table weathernow-users"
+   },
+   {
+    "area": "s3.list",
+    "target": "weathernow-user-uploads",
+    "outcome": "blocked",
+    "detail": "AccessDenied for anonymous listing"
+   },
+   {
+    "area": "takeover",
+    "target": "3 subdomains with CNAMEs",
+    "outcome": "worked",
+    "detail": "Unclaimed: status.weathernow.example (GitHub Pages)"
+   },
+   {
+    "area": "api.unauth",
+    "target": "api.weathernow.example",
+    "outcome": "worked",
+    "detail": "84 URLs called without login: 22 require login, 1 answered with data"
+   },
+   {
+    "area": "api.forged",
+    "target": "api.weathernow.example",
+    "outcome": "blocked",
+    "detail": "All 22 protected routes rejected an unsigned (alg=none) admin token"
+   },
+   {
+    "area": "api.admin.anon",
+    "target": "/v1/admin/users",
+    "outcome": "blocked",
+    "detail": "1 admin URL(s) called without login: 1 require login, 0 answered"
+   },
+   {
+    "area": "testaccounts.login",
+    "target": "A, B",
+    "outcome": "worked",
+    "detail": "Both test accounts signed in"
+   },
+   {
+    "area": "identity.authenticated",
+    "target": "us-east-1:3f2a9c1e-5b7d-4e8f-9a1b-2c3d4e5f6a7b",
+    "outcome": "blocked",
+    "detail": "The identity pool gave no AWS keys for test user A's login"
+   },
+   {
+    "area": "api.admin.user",
+    "target": "1 admin route(s)",
+    "outcome": "blocked",
+    "detail": "All 1 admin route(s) refused an ordinary user"
+   },
+   {
+    "area": "api.bola",
+    "target": "14 requests",
+    "outcome": "worked",
+    "detail": "1 route(s) returned B's data to A"
+   }
   ]
  }
 }

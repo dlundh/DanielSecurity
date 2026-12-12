@@ -44,9 +44,9 @@ final class AppModel: ObservableObject {
     @Published var editing: Project?
     @Published var isNewProject = false
     @Published var toast: String?
-    @Published var dashboardTab: DashboardTab = .findings
+    @Published var dashboardTab: DashboardTab = .scenarios
 
-    enum DashboardTab: String, CaseIterable { case findings = "Findings", surface = "Attack Surface" }
+    enum DashboardTab: String, CaseIterable { case scenarios = "How They Get In", findings = "Findings", surface = "Attack Surface" }
 
     let store = Store.shared
 

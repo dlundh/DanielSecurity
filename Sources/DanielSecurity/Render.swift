@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import SecurityCore
 
-/// `DanielSecurity --render <out.png> [project name] [--light] [--editor] [--surface]`
+/// `DanielSecurity --render <out.png> [project name] [--light] [--editor] [--surface | --findings] [--expand-all] [--height N]`
 /// Draws the real window offscreen (used for README screenshots and visual checks).
 enum Render {
     @MainActor
@@ -18,7 +18,10 @@ enum Render {
         let model = AppModel()
         if let n = projectName, let p = model.projects.first(where: { $0.name == n }) { model.selection = p.id }
         if args.contains("--surface") { model.dashboardTab = .surface }
-        let size = NSSize(width: 1440, height: 900)
+        if args.contains("--findings") { model.dashboardTab = .findings }
+        if args.contains("--expand-all") { ScenariosView.expandAll = true }
+        let height = args.firstIndex(of: "--height").flatMap { Int(args[safe: $0 + 1] ?? "") } ?? 900
+        let size = NSSize(width: 1440, height: CGFloat(height))
         let root: AnyView = args.contains("--editor") && model.selected != nil
             ? AnyView(ProjectEditor(project: model.selected!, isNew: false).environmentObject(model))
             : AnyView(ContentView().environmentObject(model).frame(width: size.width, height: size.height))
@@ -44,4 +47,8 @@ enum Render {
         print("wrote \(out)")
         exit(0)
     }
+}
+
+extension Array {
+    subscript(safe i: Int) -> Element? { indices.contains(i) ? self[i] : nil }
 }

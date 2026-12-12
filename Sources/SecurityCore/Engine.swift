@@ -38,6 +38,7 @@ public enum ScanEngine {
 
         var plan: [(String, Double)] = []
         var surface: Surface?
+        var reconLevel: String?
         var discoveredSites: [String] = []
         if project.recon.enabled { plan.append(("recon", 0.5)) }
         if project.aws.enabled { plan.append(("aws", 0.35)) }
@@ -70,6 +71,7 @@ public enum ScanEngine {
                                   fix: "In project settings, tick 'I own these or am authorised to test them'. Active tests then try what an attacker would (guest credentials, open sign-up, APIs without login, public buckets) - read-only."))
                 }
                 surface = ctx.surface
+                reconLevel = cfg.active ? (cfg.level == .testAccounts ? "testAccounts" : "safe") : "passive"
                 discoveredSites = surface?.hosts.filter { ($0.status ?? 0) >= 200 && ($0.status ?? 0) < 400 }.map { "https://\($0.name)" } ?? []
             case "aws":
                 if let cli = AWSCLI(profile: project.aws.profile) {
@@ -107,6 +109,7 @@ public enum ScanEngine {
         var report = ScanReport(id: id, projectID: project.id, projectName: project.name, started: started, finished: finished,
                                 findings: r.findings, log: r.log, cancelled: r.cancelled)
         report.surface = surface
+        if let lvl = reconLevel { report.recon = ReconRun(level: lvl, attempts: r.attempts) }
         return report
     }
 

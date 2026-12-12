@@ -128,6 +128,7 @@ public enum Exporter {
             if !ids.isEmpty { out.append("- **Exposed identifiers:** " + ids.prefix(15).map { "\($0.kind) `\($0.value)` (\($0.source))" }.joined(separator: "; ")) }
             out.append("")
         }
+        out += scenarios(Scenarios.build(report), tasks: tasks)
         out += [rules(project), "## Task index", "", "| ID | Priority | Area | Task | Locations | Human? |", "|---|---|---|---|---|---|"]
         for t in tasks {
             let p = priority[t.severity]!.components(separatedBy: " -")[0]
@@ -167,6 +168,45 @@ public enum Exporter {
         return out.joined(separator: "\n")
     }
 
+    /// Attack scenarios as Markdown: full steps for the ones that work, one line each for the rest.
+    public static func scenarios(_ list: [Scenario], tasks: [Task] = []) -> [String] {
+        guard !list.isEmpty else { return [] }
+        let live = list.filter { $0.verdict == .works || $0.verdict == .worksIf }
+        var out = ["## How an attacker gets in", "",
+                   "_Each scenario is a plan an outsider would follow, with every step marked from what the scan saw: WORKS (the attacker gets through), IF (works only with something extra), BLOCKED, NOT TESTED. Fixing the marked step breaks the whole chain._", ""]
+        if live.isEmpty { out += ["No scenario works from outside in this scan.", ""] }
+        let mark: [Scenario.State: String] = [.works: "[WORKS]", .needs: "[IF]", .blocked: "[BLOCKED]", .untested: "[NOT TESTED]", .unreached: "[not reached]"]
+        for (n, sc) in live.enumerated() {
+            out += ["### \(n + 1). \(sc.goal) - \(sc.verdict.rawValue)",
+                    "- **Who:** \(sc.attacker) · **What they get:** \(sc.impact) · **Severity:** \(sc.effectiveSeverity.label)",
+                    "- **Verdict:** \(sc.summary)"]
+            for (i, st) in sc.steps.enumerated() {
+                var line = "  \(i + 1). \(mark[st.state]!) **\(st.action)**\(st.optional ? " _(optional)_" : "") - \(st.outcome)"
+                if !st.evidence.isEmpty {
+                    let ev = st.evidence.replacingOccurrences(of: #"\s*\n\s*"#, with: "; ", options: .regularExpression)
+                    line += " _(\(ev.prefix(260)))_"
+                }
+                if i == sc.breakStep { line += "  ← **break the chain here**" }
+                out.append(line)
+            }
+            if let b = sc.breakStep {
+                let fix = sc.steps[b].fix
+                let task = tasks.first { !$0.remediation.isEmpty && $0.remediation == fix }
+                out.append("- **Fix:** \(task.map { "\($0.id) - " } ?? "")\(fix)")
+            }
+            out.append("")
+        }
+        let rest = list.filter { $0.verdict == .blocked || $0.verdict == .untested }
+        if !rest.isEmpty {
+            out += ["**Also tried:**", ""]
+            for sc in rest {
+                out.append("- [\(sc.verdict == .blocked ? "BLOCKED" : "NOT TESTED")] \(sc.goal) - \(sc.summary)" + (sc.verdict == .untested ? " (\(sc.howToTest))" : ""))
+            }
+            out.append("")
+        }
+        return out
+    }
+
     /// One finding as Markdown (for pasting into a chat or issue).
     public static func fixPlanSnippet(_ f: Finding) -> String {
         var out = ["### \(f.title)", "- **Severity:** \(f.severity.label) · **Check:** `\(f.checkID)`"]
@@ -192,11 +232,11 @@ public enum Exporter {
     }
 
     public static func json(project: String, report: ScanReport, findings: [Finding]) -> String {
-        struct Out: Codable { var generator = "DanielSecurity"; var project: String; var score: Int; var started: Date; var tasks: [Task] }
+        struct Out: Codable { var generator = "DanielSecurity"; var project: String; var score: Int; var started: Date; var scenarios: [Scenario]; var tasks: [Task] }
         let e = JSONEncoder()
         e.outputFormatting = [.prettyPrinted, .sortedKeys]
         e.dateEncodingStrategy = .iso8601
-        let data = (try? e.encode(Out(project: project, score: report.score, started: report.started, tasks: tasks(findings)))) ?? Data()
+        let data = (try? e.encode(Out(project: project, score: report.score, started: report.started, scenarios: Scenarios.build(report), tasks: tasks(findings)))) ?? Data()
         return String(decoding: data, as: UTF8.self)
     }
 
@@ -207,6 +247,7 @@ public enum Exporter {
         var out = ["# \(project) Security Report - \(when)", "", "**Security score: \(report.score)/100**", ""]
         let c = report.counts()
         out.append(Severity.allCases.map { "\($0.label): \(c[$0] ?? 0)" }.joined(separator: " | "))
+        out += [""] + scenarios(Scenarios.build(report))
         var cur: Severity?
         for f in open {
             if f.severity != cur { cur = f.severity; out += ["", "## \(f.severity.label)", ""] }

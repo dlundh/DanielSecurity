@@ -726,6 +726,14 @@ final class AWSScanner: @unchecked Sendable {
             if (d.str("MfaConfiguration") ?? "OFF") == "OFF" {
                 add("aws.cognito.mfa", "Cognito user pool MFA is OFF", .medium, rid,
                     fix: "Set MFA to OPTIONAL at minimum (offer TOTP or passkeys); REQUIRED for admin pools.")
+            } else if d.str("MfaConfiguration") == "OPTIONAL" {
+                add("aws.cognito.mfa_optional", "Cognito MFA is optional (only users who turn it on are protected)", .info, rid,
+                    fix: "Fine for a consumer app; nudge users to turn it on and require it for admins.")
+            } else {
+                add("aws.cognito.mfa_on", "Cognito MFA is required", .pass, rid)
+            }
+            if (d.d("UserPoolAddOns").str("AdvancedSecurityMode") ?? "OFF") != "OFF" || d.s("UserPoolTier") == "PLUS" {
+                add("aws.cognito.threat_on", "Cognito threat protection is on", .pass, rid)
             }
             let minLen = d.d("Policies").d("PasswordPolicy").i("MinimumLength") ?? 0
             if minLen < 10 {
