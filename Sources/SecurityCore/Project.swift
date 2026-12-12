@@ -49,6 +49,10 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
 
     /// Outside-in: what an attacker can discover and do starting from your domains and public app build.
     public struct Recon: Codable, Hashable, Sendable {
+        public enum Environment: String, Codable, CaseIterable, Sendable {
+            case production = "Production (detection only, never writes)"
+            case staging = "Staging copy (write-capable tests allowed)"
+        }
         public enum Level: String, Codable, CaseIterable, Sendable {
             case passive = "Passive only"
             case safe = "Safe verification"
@@ -66,12 +70,15 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
         public var testUserA = ""                    // usernames; passwords/tokens live in the keychain
         public var testUserB = ""
         public var objectPaths: [String] = []        // e.g. /users/{id}, /posts/{postId} for cross-user tests
+        public var injection = true                  // send detection-only injection probes (XSS, SQL, NoSQL, SSTI, traversal, redirect, SSRF)
+        public var environment: Environment = .production
         public init() {}
 
         public var active: Bool { authorized && level != .passive }
 
         enum CodingKeys: String, CodingKey {
             case enabled, domains, certificateLogs, javascript, codeSearch, appBuild, level, authorized, maxHosts, testUserA, testUserB, objectPaths
+            case injection, environment
         }
 
         public init(from d: Decoder) throws {
@@ -81,6 +88,7 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
             javascript = v(.javascript, true); codeSearch = v(.codeSearch, true); appBuild = v(.appBuild, true)
             level = v(.level, .safe); authorized = v(.authorized, false); maxHosts = v(.maxHosts, 30)
             testUserA = v(.testUserA, ""); testUserB = v(.testUserB, ""); objectPaths = v(.objectPaths, [])
+            injection = v(.injection, true); environment = v(.environment, .production)
         }
     }
 

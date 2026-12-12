@@ -125,7 +125,7 @@ final class AWSScanner: @unchecked Sendable {
 
         let global: [(String, () async throws -> Void)] = [
             ("iam_root", iamRoot), ("iam_users", iamUsers), ("iam_password_policy", iamPasswordPolicy),
-            ("iam_policies", iamPolicies), ("iam_roles_trust", iamRolesTrust),
+            ("iam_policies", iamPolicies), ("iam_roles_trust", iamRolesTrust), ("iam_escalation_graph", iamEscalation),
             ("cloudfront", cloudfront), ("s3", s3), ("s3_account_pab", s3AccountPAB),
             ("route53_takeover", route53Takeover), ("cloudtrail", cloudtrail),
         ]

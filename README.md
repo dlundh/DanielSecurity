@@ -27,11 +27,36 @@ A security scanner for macOS (14+), written in SwiftUI, that looks at my apps, w
 - **Supabase:** tables readable with the anon key (missing row-level security).
 - **Leaked keys:** checked with the provider's read-only "who am I" call (AWS, Stripe, GitHub, OpenAI, Anthropic, Slack, SendGrid).
 
+**Injection testing (detection-only).** Every parameter it can find — from your JavaScript, app build, GET forms, and routes that answer without a login — gets probes with unique random markers. A flaw is reported only when the response proves it:
+- **reflected XSS:** a random tag comes back unencoded in HTML
+- **template injection:** unique arithmetic gets computed
+- **SQL injection:** database error signatures, or a repeated, stable difference between `1 AND 1=1` and `1 AND 1=2`. It never uses `OR 1=1`, which can touch every row if the input reaches an UPDATE or DELETE.
+- **NoSQL operator injection:** `param[$ne]=` returns other users' records
+- **path traversal:** a system file's signature comes back
+- **open redirect and CRLF header injection**
+- **in-band SSRF:** cloud metadata comes back
+- **Host-header poisoning:** a spoofed host appears in links
+
+If Nuclei is installed, its DAST templates add blind cases (blind SSRF and injection) with out-of-band callbacks. Intrusive and denial-of-service templates are always excluded, and time-based ones are excluded in production.
+
+**Access-control bypasses.** On every route that requires a login, it tries the classic 403 bypasses: case, trailing slash, `;`, `%2f`, `..;/`, `.json`, HEAD instead of GET, `X-Original-URL`/`X-Rewrite-URL`, and internal-IP headers.
+
+**Sign-in flows.** Password-reset enumeration (using a made-up email, so nothing is sent), and OAuth / hosted-UI `redirect_uri` validation: does sign-in hand codes to someone else's site or to localhost? It also checks whether the implicit flow is enabled.
+
 **3. Cross-user tests (optional, two test accounts).** It signs in as two ordinary test users and checks:
 - whether user A can read user B's objects (BOLA/IDOR)
 - whether A can reach admin routes
 - whether A can rewrite its own privilege attributes (by writing back the same value)
 - what a logged-in user's AWS role can do
+- an **access matrix**: every route called as nobody, user A and user B, to find privileged functions an ordinary user can call and routes that ignore the login
+- **forged tokens** against a route that needs a login:
+  - the payload edited under the real signature
+  - the signature stripped
+  - **RS256→HS256 key confusion**, signed with your issuer's public JWKS key
+  - `kid` path injection with an empty key
+- **token lifetime**, and whether tokens still work after the user signs out. This signs out the test user only.
+- **predictable IDs**
+- **mass assignment** (`role=admin` in a profile update). This writes, so it only runs when the project's environment is set to a staging copy.
 
 **4. Tell it as attack scenarios.** The **How They Get In** tab turns everything above into the plans a real attacker would follow, one per goal:
 - use a key left in the app or site
@@ -56,11 +81,30 @@ The scenario's verdict follows from its steps: *Works now*, *Works if…*, *Bloc
 
 **Rules it follows:**
 - It never uses your own cloud credentials. Outsider calls run unsigned, or with credentials an outsider obtained.
-- It's read-only: GET, list and describe calls with tiny limits. It reports field *names*, never record values.
+- In production it's read-only: GET, list and describe calls with tiny limits, and injection probes are detection-only GETs. It reports field *names*, never record values. Tests that write (mass assignment) run only when a project's environment is set to a staging copy.
 - It doesn't guess passwords. The only login attempts are one for a made-up user and your own test accounts.
 - Active tests run only after you confirm you own the targets.
 
 It also runs **hardening checks** on every discovered site: TLS, headers, cookies, CORS, exposed files, outdated libraries, error leakage, login pages served over HTTP, and DNS/email (SPF, DMARC, CAA). The old **inside view** of AWS (read-only checks with your CLI credentials) stays available as an optional step, to explain the root cause of an attack path.
+
+**AWS privilege-escalation graph (inside view).** With the optional inside view on, it reads the account's IAM in one read-only call and builds a graph of every principal. Edges are the known escalation techniques:
+- `iam:PassRole` with Lambda, EC2, ECS, CloudFormation, Glue, CodeBuild or SageMaker
+- `CreatePolicyVersion`, and attaching or putting policies on itself
+- `AddUserToGroup`
+- `CreateAccessKey` or login profiles on other users
+- `UpdateAssumeRolePolicy`, `AssumeRole` trust
+- `UpdateFunctionCode`, `ssm:SendCommand`
+
+A shortest-path search then runs from every foothold an attacker can get to "administrator of the account": Cognito guest and logged-in roles, GitHub Actions roles, roles trusting `*`, Lambda and EC2 roles, and leaked user keys. When the attacker's view has already shown the foothold is reachable (for example, guest keys are handed out), the scenario shows the full chain from outside to admin.
+
+**Self-test.** `DanielSecurity --selftest` checks the escalation graph against IAM fixtures, the JWT key-confusion encoder, and loading of old reports. To also check every injection and bypass detector, run it against the bundled, deliberately vulnerable local server:
+
+```bash
+python3 Scripts/vulnerable_server.py 48765 &
+$APP --selftest http://127.0.0.1:48765      # each detector must fire on its vulnerable route and stay quiet on the safe ones
+```
+
+**What it can't replace.** A good human pen test still finds business-logic flaws, such as abusing tips, refunds or race conditions in ways nobody designed for, plus creative multi-step chains. It also gives you an independent report you can hand to customers or auditors. DanielSecurity covers the systematic part every week, so a pen tester finds far less when you do need one.
 
 ## What it checks
 

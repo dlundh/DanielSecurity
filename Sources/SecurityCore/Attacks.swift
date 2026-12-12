@@ -17,6 +17,8 @@ final class Attacks: @unchecked Sendable {
     let http: HTTPClient
     let aws = Shell.which("aws")
     var signupOpen: [String: Bool] = [:]          // pool -> open
+    var openRoutes: [URL] = []                    // routes that answered with data without login (injection targets)
+    var protectedRoutes: [URL] = []               // routes that answered 401/403 without login (bypass targets)
     private var requests = 0
     private let lock = NSLock()
 
@@ -80,7 +82,8 @@ final class Attacks: @unchecked Sendable {
         let span = p1 - p0
         let steps: [(String, () async -> Void)] = [
             ("leaked keys", validateSecrets), ("Cognito user pools", cognitoUserPools), ("Cognito identity pools", identityPools),
-            ("S3 buckets", buckets), ("takeovers", takeovers), ("APIs without login", unauthenticatedAPIs), ("WebSockets", websockets), ("AppSync", appsync),
+            ("S3 buckets", buckets), ("takeovers", takeovers), ("APIs without login", unauthenticatedAPIs),
+            ("injection (detection-only)", injection), ("access-control bypasses", accessBypasses), ("sign-in flows", signInFlows), ("WebSockets", websockets), ("AppSync", appsync),
             ("Firebase", firebase), ("Supabase", supabase),
         ]
         for (i, (name, step)) in steps.enumerated() {
@@ -403,8 +406,10 @@ final class Attacks: @unchecked Sendable {
             let lock = NSLock()
             var open: [(String, String, Int, [String])] = []
             var protected = 0
+            var protectedURLs: [URL] = []
             func add(_ x: (String, String, Int, [String])) { lock.lock(); open.append(x); lock.unlock() }
             func protect() { lock.lock(); protected += 1; lock.unlock() }
+            func protect(_ u: URL) { lock.lock(); protected += 1; protectedURLs.append(u); lock.unlock() }
         }
         let results = Results()
         let forgedOK = Results()
@@ -416,7 +421,7 @@ final class Attacks: @unchecked Sendable {
             guard let st = res.status else { return }
             if u.path.lowercased().contains("admin") { st == 200 ? adminOpen.protect() : (st == 401 || st == 403) ? adminBlocked.protect() : () }
             if st == 401 || st == 403 {
-                results.protect()
+                results.protect(u)
                 let f = await http.fetch(u, headers: ["Authorization": "Bearer " + forged], timeout: 10)
                 if let s2 = f.status, s2 < 300, f.text != res.text {
                     forgedOK.protect()
@@ -447,6 +452,8 @@ final class Attacks: @unchecked Sendable {
                        path: [PathStep("Found in", source), PathStep("GET (no login)", "200 with \(records) records")])
             }
         }
+        openRoutes = results.open.compactMap { URL(string: $0.0) }
+        protectedRoutes = results.protectedURLs
         let probed = min(requestsList.count, 260)
         let hostsList = Set(requestsList.compactMap { $0.0.host }).sorted()
         if probed == 0 {
@@ -812,5 +819,9 @@ struct TestAccounts {
             a.r.add(Finding("attack.api.bola_untested", "Cross-user tests had no object URLs to try", .info, .exposure,
                             fix: "Add your object routes under Test accounts → Object paths, e.g. /users/{id}, /posts/{postId}, /tips/{id}."))
         }
+        await accessMatrix(A: A, B: B, urls: Array(concrete.prefix(80)))
+        predictableIDs(A: A, B: B)
+        await massAssignment(A: A, urls: Array(concrete.prefix(80)))
+        await tokenAttacks(A: A, urls: Array(concrete.prefix(80)))   // last: ends by signing test user A out
     }
 }

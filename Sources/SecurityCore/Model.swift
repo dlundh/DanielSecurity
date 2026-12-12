@@ -198,3 +198,25 @@ public enum Refs {
     public static let headers = "https://owasp.org/www-project-secure-headers/"
     public static let webTop10 = "https://owasp.org/Top10/"
 }
+
+// Reports saved by older versions lack newer fields; decode tolerantly so history never disappears.
+extension ScanReport {
+    enum CodingKeys: String, CodingKey {
+        case id, projectID, projectName, started, finished, findings, log, cancelled, surface, recon, stealth, actions
+    }
+    public init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        projectID = try c.decode(UUID.self, forKey: .projectID)
+        projectName = (try? c.decodeIfPresent(String.self, forKey: .projectName)) ?? nil ?? ""
+        started = try c.decode(Date.self, forKey: .started)
+        finished = (try? c.decodeIfPresent(Date.self, forKey: .finished)) ?? nil
+        findings = (try? c.decodeIfPresent([Finding].self, forKey: .findings)) ?? nil ?? []
+        log = (try? c.decodeIfPresent([String].self, forKey: .log)) ?? nil ?? []
+        cancelled = (try? c.decodeIfPresent(Bool.self, forKey: .cancelled)) ?? nil ?? false
+        surface = (try? c.decodeIfPresent(Surface.self, forKey: .surface)) ?? nil
+        recon = (try? c.decodeIfPresent(ReconRun.self, forKey: .recon)) ?? nil
+        stealth = (try? c.decodeIfPresent(Bool.self, forKey: .stealth)) ?? nil ?? false
+        actions = (try? c.decodeIfPresent([AttackAction].self, forKey: .actions)) ?? nil ?? []
+    }
+}

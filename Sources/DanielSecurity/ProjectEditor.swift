@@ -106,6 +106,17 @@ struct ProjectEditor: View {
                     Text("Try it, read-only (safe verification)").tag(Project.Recon.Level.safe)
                     Text("Safe verification + two test accounts").tag(Project.Recon.Level.testAccounts)
                 }
+                if project.recon.level != .passive {
+                    Toggle(isOn: $project.recon.injection) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Test inputs for injection (XSS, SQL, NoSQL, template, traversal, redirect, SSRF)")
+                            Text("Detection-only GET probes with unique markers. Blind cases use Nuclei if installed.").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    Picker("Environment", selection: $project.recon.environment) {
+                        ForEach(Project.Recon.Environment.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                }
                 Toggle(isOn: $project.recon.authorized) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("I own these domains and apps, or am authorised to test them")

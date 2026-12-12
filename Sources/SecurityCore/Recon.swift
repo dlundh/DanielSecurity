@@ -15,6 +15,7 @@ struct Found: Hashable, Sendable {
         case apiEndpoint = "API endpoint", graphql = "GraphQL endpoint", appsyncKey = "AppSync API key"
         case bucket = "S3 bucket", firebase = "Firebase project", supabase = "Supabase project"
         case secret = "Secret", googleKey = "Google API key", publicRepo = "Public code mention"
+        case oauthDomain = "OAuth sign-in domain"
     }
 
     var isSecret: Bool { kind == .secret || kind == .appsyncKey }
@@ -26,6 +27,7 @@ final class ReconContext: @unchecked Sendable {
     private(set) var hosts: [String: Surface.Host] = [:]
     private(set) var found: [Found] = []
     private(set) var paths: [String: String] = [:]     // API path -> where seen
+    private(set) var params: [String: Set<String>] = [:]  // path or absolute URL (no query) -> query parameter names seen
     let domains: [String]
 
     init(domains: [String]) { self.domains = domains.map { $0.lowercased() } }
@@ -63,6 +65,11 @@ final class ReconContext: @unchecked Sendable {
     }
 
     func addPath(_ p: String, source: String) { locked { if paths[p] == nil && paths.count < 150 { paths[p] = source } } }
+    func addParams(_ key: String, _ names: [String]) {
+        let clean = names.filter { $0.range(of: #"^[A-Za-z_][A-Za-z0-9_\-\[\].]{0,40}$"#, options: .regularExpression) != nil }
+        guard !clean.isEmpty else { return }
+        locked { if params.count < 300 { params[key, default: []].formUnion(clean) } }
+    }
 
     func all(_ k: Found.Kind) -> [Found] { locked { found.filter { $0.kind == k } } }
 
@@ -188,6 +195,43 @@ enum Extract {
             if h.hasPrefix("api.") || h.contains(".api.") || u.path.hasPrefix("/api") || u.path.matches(#"^/v\d"#) {
                 ctx.add(Found(kind: .apiEndpoint, value: "https://\(h)", source: source))
                 if u.path.count > 1 { ctx.addPath(u.path, source: source) }
+            }
+        }
+        // Query parameters: absolute URLs on your hosts, relative paths, and URLSearchParams / form fields
+        each(#"https?://([a-z0-9][a-z0-9.\-]+\.[a-z]{2,})(/[A-Za-z0-9_\-./]*)\?([A-Za-z0-9_\-=&%.\[\]]{1,300})"#, .caseInsensitive) { url, _ in
+            guard let u = URLComponents(string: url), let h = u.host, ctx.owns(h) else { return }
+            ctx.addParams("https://\(h)\(u.path.isEmpty ? "/" : u.path)", (u.queryItems ?? []).map { $0.name })
+        }
+        each(#"["'`](/[A-Za-z0-9_\-./]{1,100})\?([A-Za-z0-9_\-]+)="#) { m, _ in
+            if let p = m.firstMatch(#"(?<=["'`])/[A-Za-z0-9_\-./]+"#), let n = m.firstMatch(#"(?<=\?)[A-Za-z0-9_\-]+"#) { ctx.addParams(p, [n]) }
+        }
+        each(#"(?:searchParams\.(?:set|append|get)|URLSearchParams[^)]{0,40}\.(?:set|append))\(\s*["']([A-Za-z0-9_\-]{1,40})["']"#, group: 1) { n, _ in
+            ctx.addParams("*", [n])
+        }
+        // OAuth / Cognito hosted-UI sign-in domains
+        each(#"\b([a-z0-9][a-z0-9\-]{1,62}\.auth\.\#(region)\.amazoncognito\.com)\b"#, group: 1) { v, _ in
+            ctx.add(Found(kind: .oauthDomain, value: v, source: source))
+        }
+        each(#"(?i)["']?domain["']?\s*[:=]\s*["']([a-z0-9][a-z0-9.\-]+\.[a-z]{2,})["']"#, group: 1) { v, loc in
+            let around = near(loc, 500)
+            if around.contains("redirectSignIn") || around.contains("oauth") || around.contains("OAuth") { ctx.add(Found(kind: .oauthDomain, value: v, source: source)) }
+        }
+        // GET forms on your pages (search boxes, filters): their fields are parameters an attacker will try
+        if text.contains("<form") {
+            let page = source.hasPrefix("HTML of ") ? "https://" + source.dropFirst("HTML of ".count) + "/" : nil
+            for (form, _) in text.allMatches(#"(?is)<form\b[^>]*>.*?</form>"#).prefix(20) {
+                let method = (form.firstMatch(#"(?i)(?<=method=["'])\w+"#) ?? "get").lowercased()
+                guard method == "get" else { continue }
+                let names = form.allMatches(#"(?i)(?<=\bname=["'])[A-Za-z0-9_\-\[\]]+"#).map { $0.0 }
+                let action = form.firstMatch(#"(?i)(?<=action=["'])[^"']*"#) ?? ""
+                if action.hasPrefix("http"), let u = URL(string: action), let h = u.host, ctx.owns(h) {
+                    ctx.addParams("https://\(h)\(u.path.isEmpty ? "/" : u.path)", names)
+                } else if action.hasPrefix("/") {
+                    if let page, let u = URL(string: page), let h = u.host { ctx.addParams("https://\(h)\(action.components(separatedBy: "?")[0])", names) }
+                    else { ctx.addParams(action.components(separatedBy: "?")[0], names) }
+                } else if let page {
+                    ctx.addParams(page, names)
+                }
             }
         }
         // Relative API paths

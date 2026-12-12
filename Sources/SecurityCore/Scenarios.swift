@@ -91,7 +91,8 @@ public enum Scenarios {
         let f = Facts(report, project: project)
         var out: [Scenario] = []
         let makers: [(Facts) -> [Scenario]] = [leakedKeys, guestAWS, signupAWS, forgedToken, openAPI, crossUser, admin, database, storage,
-                                               websocket, lambdaURL, takeover, passwordReuse, phishing, wifi, scriptInjection]
+                                               websocket, lambdaURL, takeover, passwordReuse, phishing, wifi, scriptInjection,
+                                               injections, pathBypass, oauthTheft, tokenAfterLogout, awsTakeover]
         for make in makers {
             out += make(f)
         }
@@ -350,6 +351,12 @@ public enum Scenarios {
         let cmd = "curl -i -H 'Authorization: Bearer \(forgedToken_)' \(target)\(f.apiPaths.first?.value ?? "/")"
         if let hit = f.has("attack.api.alg_none").first {
             steps.append(.init(.works, forge, "The API accepts it - it doesn't verify token signatures", evidence: hit.evidence, command: cmd, fix: hit.remediation))
+        } else if let hit = f.has("attack.auth.jwt_forgery").first {
+            steps.append(.init(.works, "Forge a token (edited payload, stripped signature, key confusion or kid injection)",
+                               "The API accepts it: " + (hit.title.components(separatedBy: "(").last?.dropLast().description ?? "forged"),
+                               evidence: hit.evidence, fix: hit.remediation))
+        } else if let t = f.tried("auth.tokens").first, t.outcome == .blocked, f.tried("api.forged").first?.outcome != .worked {
+            steps.append(.init(.blocked, forge, "Rejected - unsigned, tampered, key-confusion and kid-injection tokens were all refused", evidence: t.detail, command: cmd))
         } else if let a = f.tried("api.forged").first {
             steps.append(.init(a.outcome == .blocked ? .blocked : a.outcome == .worked ? .works : .untested, forge,
                                a.outcome == .blocked ? "Rejected: signatures are verified" : a.detail, evidence: a.detail, command: cmd))
@@ -426,15 +433,16 @@ public enum Scenarios {
                            evidence: anon?.detail ?? "", optional: !anonWorked))
         if !anonWorked {
             steps.append(f.signupStep(f.userPools.first?.value))
-            if let w = f.has("attack.cognito.writable_attr").first {
+            if let w = f.has("attack.cognito.writable_attr").first ?? f.has("attack.authz.mass_assignment").first {
                 steps.append(.init(.works, "Give the account an admin flag by editing its own profile", "The app lets users rewrite \(w.title.components(separatedBy: "change their own ").last ?? "it")",
                                    evidence: w.evidence, fix: w.remediation))
             } else if !attrs.isEmpty {
                 steps.append(.init(.blocked, "Give the account an admin flag by editing its own profile", "Role-like attributes can't be changed by users", optional: true))
             }
             let call = "Call the admin routes as an ordinary user"
-            if let hit = f.has("attack.api.admin").first {
-                steps.append(.init(.works, call, "Admin routes answer an ordinary user", evidence: f.has("attack.api.admin").map { $0.resource }.joined(separator: "\n"), fix: hit.remediation))
+            if let hit = f.has("attack.api.admin").first ?? f.has("attack.authz.bfla").first {
+                steps.append(.init(.works, call, "Privileged routes answer an ordinary user",
+                                   evidence: (f.has("attack.api.admin") + f.has("attack.authz.bfla")).map { $0.resource }.joined(separator: "\n"), fix: hit.remediation))
             } else if let u = user {
                 steps.append(.init(u.outcome == .blocked ? .blocked : .works, call, u.outcome == .blocked ? "Refused: the admin role is checked" : u.detail, evidence: u.detail))
             } else {
@@ -580,7 +588,10 @@ public enum Scenarios {
         } else if let c = f.prefixed("aws.cognito.").first {
             steps.append(.init(.works, "Read the login endpoint from the app", "The app signs users in with Cognito (\(c.resource.components(separatedBy: " · ").last ?? c.resource))"))
         }
-        if let e = f.tried("cognito.enum").first {
+        if let re = f.has("attack.auth.reset_enum").first {
+            steps.append(.init(.works, "Check which email addresses have accounts", "The password-reset error says whether an email is registered",
+                               evidence: re.evidence, fix: re.remediation, optional: true))
+        } else if let e = f.tried("cognito.enum").first {
             steps.append(.init(e.outcome == .worked ? .works : e.outcome == .blocked ? .blocked : .untested, "Check which email addresses have accounts",
                                e.outcome == .worked ? "The login error says whether an email is registered" : "Login errors don't reveal it",
                                evidence: e.detail, fix: f.has("attack.cognito.user_enum").first?.remediation ?? "", optional: true))
@@ -629,6 +640,10 @@ public enum Scenarios {
                                      : "Receivers are told to deliver it anyway (DMARC p=none); only their spam filters stand in the way",
                                    evidence: weak.map { $0.title }.joined(separator: "\n"), command: cmd,
                                    fix: dmarcFix.isEmpty ? "Publish DMARC p=quarantine, then p=reject once your real senders pass SPF/DKIM." : dmarcFix))
+            }
+            if let red = f.has("attack.inject.redirect").first(where: { $0.resource.contains(d) }) ?? f.has("attack.inject.redirect").first {
+                steps.append(.init(.works, "Make the link start with your real domain", "Your open redirect forwards it to the attacker's page",
+                                   evidence: red.evidence, fix: red.remediation, optional: true))
             }
             if f.hasAccounts {
                 steps.append(.init(.needs, "Link to a copy of your login page on a look-alike domain", "A user clicks the link and types their password"))
@@ -686,20 +701,29 @@ public enum Scenarios {
 
     static func scriptInjection(_ f: Facts) -> [Scenario] {
         let noCSP = f.has("web.header.csp") + f.has("web.header.csp_weak")
-        guard !noCSP.isEmpty else { return [] }
+        guard !noCSP.isEmpty || !f.has("attack.inject.xss").isEmpty else { return [] }
         let hosts = Set(noCSP.map { $0.resource }).sorted()
         let outdated = f.has("web.outdated_lib")
         var steps: [Scenario.Step] = []
         let inject = "Find a way to inject a script into one of your pages (an XSS bug)"
-        if let o = outdated.first {
+        if let x = f.has("attack.inject.xss").first {
+            steps.append(.init(.works, inject, "Confirmed: \(x.title)", evidence: x.evidence, fix: x.remediation))
+        } else if let o = outdated.first {
             steps.append(.init(.works, inject, "Pages load libraries with known XSS issues", evidence: outdated.map { "\($0.resource): \($0.title)" }.joined(separator: "\n"), fix: o.remediation))
+        } else if let t = f.tried("inject").first, t.outcome != .skipped {
+            steps.append(.init(.needs, inject, "There's an XSS bug the scan can't reach (stored or DOM-based) - reflected XSS was tested and not found", evidence: t.detail))
         } else {
-            steps.append(.init(.needs, inject, "There's an XSS bug in a page (this scan doesn't hunt for them)"))
+            steps.append(.init(.needs, inject, "There's an XSS bug in a page (injection testing didn't run)"))
         }
-        let weak = noCSP.contains { $0.checkID == "web.header.csp_weak" }
-        steps.append(.init(.works, "Have the browser run it", weak ? "The Content-Security-Policy allows inline scripts, so it runs" : "No Content-Security-Policy, so nothing stops it",
-                           evidence: "On: " + hosts.joined(separator: ", "), command: "curl -sI https://\(hosts[0])/ | grep -i content-security-policy",
-                           fix: noCSP.first!.remediation))
+        if let first = noCSP.first {
+            let weak = noCSP.contains { $0.checkID == "web.header.csp_weak" }
+            steps.append(.init(.works, "Have the browser run it", weak ? "The Content-Security-Policy allows inline scripts, so it runs" : "No Content-Security-Policy, so nothing stops it",
+                               evidence: "On: " + hosts.joined(separator: ", "), command: "curl -sI https://\(hosts[0])/ | grep -i content-security-policy",
+                               fix: first.remediation))
+        } else {
+            steps.append(.init(.needs, "Have the browser run it", "The page's Content-Security-Policy doesn't block it (most inline payloads are blocked)",
+                               fix: "Keep the CSP strict (nonces, no 'unsafe-inline') and fix the injection itself."))
+        }
         let cookies = f.has("web.cookie").filter { $0.severity <= .medium }
         if f.hasAccounts {
             steps.append(.init(.works, "Act as the logged-in user", "The script runs with the user's session: it can read tokens from storage and call your API as them",
