@@ -38,6 +38,7 @@ struct ProjectDashboard: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     header
+                    if live == nil && project.recon.enabled && !project.recon.active { activeTestsBanner }
                     if let ls = live { ScanProgressCard(scan: ls) }
                     if let ls = live, ls.stealth {
                         LiveAttackTimeline(scan: ls)
@@ -143,6 +144,37 @@ struct ProjectDashboard: View {
             .padding(.top, 18)
             if showDecided { ForEach(decided) { f in card(f) } }
         }
+    }
+
+    /// Active tests (injection, bypasses, token attacks, guest credentials…) are off until you confirm ownership.
+    var activeTestsBanner: some View {
+        HStack(alignment: .center, spacing: 14) {
+            Image(systemName: "exclamationmark.shield").font(.title2).foregroundStyle(Severity.high.color)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(project.recon.authorized ? "Only passive checks run for this project" : "Only passive checks ran - active tests are off")
+                    .font(.headline)
+                Text(project.recon.authorized
+                     ? "\"When something is found\" is set to Only observe. Choose safe verification in the project settings to run injection tests, login-bypass tricks, token attacks and the rest."
+                     : "Injection tests, login-bypass tricks, token attacks, guest-credential and API checks only run on targets you confirm you own or may test (\(project.recon.domains.joined(separator: ", ")))."
+                ).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 10)
+            if project.recon.authorized {
+                Button("Open Settings") { model.isNewProject = false; model.editing = project }
+            } else {
+                Button("I own these - turn on active tests") {
+                    var p = project
+                    p.recon.authorized = true
+                    if p.recon.level == .passive { p.recon.level = .safe }
+                    model.save(p)
+                    model.flash("Active tests on for \(p.name). Run the scan again to see them.")
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(14)
+        .background(Severity.high.color.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Severity.high.color.opacity(0.3)))
     }
 
     func launchAttack(_ pacing: Stealth.Pacing) {
