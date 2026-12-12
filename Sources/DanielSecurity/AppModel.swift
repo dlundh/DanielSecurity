@@ -44,6 +44,9 @@ final class AppModel: ObservableObject {
     @Published var editing: Project?
     @Published var isNewProject = false
     @Published var toast: String?
+    @Published var dashboardTab: DashboardTab = .findings
+
+    enum DashboardTab: String, CaseIterable { case findings = "Findings", surface = "Attack Surface" }
 
     let store = Store.shared
 
@@ -116,9 +119,9 @@ final class AppModel: ObservableObject {
         let ls = LiveScan(reporter: reporter)
         live[id] = ls
         viewingReportID[id] = nil
-        let bearer = Keychain.load(id) ?? ""
+        let secrets = Keychain.scanSecrets(for: p)
         ls.task = Task.detached(priority: .userInitiated) {
-            let report = await ScanEngine.run(p, reporter: reporter, bearer: bearer)
+            let report = await ScanEngine.run(p, reporter: reporter, secrets: secrets)
             await MainActor.run {
                 ls.refresh()
                 ls.stop()

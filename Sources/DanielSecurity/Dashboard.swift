@@ -21,6 +21,9 @@ struct ProjectDashboard: View {
             && (query.isEmpty || (f.title + f.resource + f.evidence + f.checkID).localizedCaseInsensitiveContains(query))
     }
     var open: [Finding] { all.filter { base($0) && $0.decision == nil && sevFilter.contains($0.severity) }.sorted { $0.severity < $1.severity } }
+    /// Verified ways in - shown first, separately from the severity groups.
+    var waysIn: [Finding] { open.filter { $0.category == .attack && $0.severity <= .medium } }
+    var rest: [Finding] { open.filter { !($0.category == .attack && $0.severity <= .medium) } }
     var decided: [Finding] { all.filter { base($0) && $0.decision != nil } }
     /// What exports contain: open findings you're looking at + decided ones (as "do not change").
     var exportSet: [Finding] {
@@ -38,6 +41,8 @@ struct ProjectDashboard: View {
                     if let ls = live { ScanProgressCard(scan: ls) }
                     if all.isEmpty && live == nil {
                         FirstScan(project: project)
+                    } else if model.dashboardTab == .surface {
+                        SurfaceView(surface: report?.surface, scanning: live != nil)
                     } else {
                         findingsList
                     }
@@ -66,6 +71,12 @@ struct ProjectDashboard: View {
             if model.viewingReportID[project.id] != nil {
                 Button("Back to latest") { model.viewingReportID[project.id] = nil }
             }
+            Picker("", selection: $model.dashboardTab) {
+                ForEach(AppModel.DashboardTab.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
         }
     }
 
@@ -92,8 +103,18 @@ struct ProjectDashboard: View {
             .frame(maxWidth: .infinity, minHeight: 80)
             .background(RoundedRectangle(cornerRadius: 12).strokeBorder(.quaternary, style: StrokeStyle(lineWidth: 1, dash: [5])))
         }
+        if !waysIn.isEmpty {
+            HStack(spacing: 8) {
+                Image(systemName: "point.3.filled.connected.trianglepath.dotted").foregroundStyle(Severity.critical.color)
+                Text("Ways in").font(.headline)
+                Text("\(waysIn.count)").foregroundStyle(.secondary)
+                Text("· verified from outside, with the path an attacker takes").font(.callout).foregroundStyle(.tertiary)
+            }
+            .padding(.top, 10)
+            ForEach(waysIn) { f in card(f) }
+        }
         ForEach(Severity.allCases, id: \.self) { sev in
-            let group = open.filter { $0.severity == sev }
+            let group = rest.filter { $0.severity == sev }
             if !group.isEmpty {
                 GroupHeader(color: sev.color, title: sev.label, count: group.count)
                 ForEach(group) { f in card(f) }

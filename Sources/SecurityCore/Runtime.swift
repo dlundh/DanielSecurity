@@ -37,14 +37,27 @@ public enum Shell {
 
     /// Runs an executable without a shell (no quoting issues). Fully non-blocking: output goes to temp files
     /// and the termination handler resumes the caller, so no threads are parked while processes run.
-    public static func run(_ exe: String, _ args: [String], timeout: TimeInterval = 120, cwd: String? = nil) async -> ShellResult {
+    /// `env`: if set, the child gets a clean environment WITHOUT any of your AWS credentials/profile,
+    /// plus these variables. Used for outsider tests so they never run with your access.
+    public static func run(_ exe: String, _ args: [String], timeout: TimeInterval = 120, cwd: String? = nil,
+                           env: [String: String]? = nil) async -> ShellResult {
         await limiter.acquire()
-        let result = await launch(exe, args, timeout: timeout, cwd: cwd)
+        let result = await launch(exe, args, timeout: timeout, cwd: cwd, env: env)
         await limiter.release()
         return result
     }
 
-    private static func launch(_ exe: String, _ args: [String], timeout: TimeInterval, cwd: String?) async -> ShellResult {
+    static func outsiderEnvironment(_ extra: [String: String]) -> [String: String] {
+        var e = environment.filter { !$0.key.hasPrefix("AWS_") }
+        e["AWS_CONFIG_FILE"] = "/dev/null"
+        e["AWS_SHARED_CREDENTIALS_FILE"] = "/dev/null"
+        e["AWS_EC2_METADATA_DISABLED"] = "true"
+        e["AWS_PAGER"] = ""
+        for (k, v) in extra { e[k] = v }
+        return e
+    }
+
+    private static func launch(_ exe: String, _ args: [String], timeout: TimeInterval, cwd: String?, env: [String: String]? = nil) async -> ShellResult {
         await withCheckedContinuation { cont in
             let fm = FileManager.default
             let base = fm.temporaryDirectory.appendingPathComponent("ds-\(UUID().uuidString)")
@@ -58,7 +71,7 @@ public enum Shell {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: exe)
             p.arguments = args
-            p.environment = environment
+            p.environment = env.map { outsiderEnvironment($0) } ?? environment
             if let cwd { p.currentDirectoryURL = URL(fileURLWithPath: cwd) }
             p.standardOutput = outH
             p.standardError = errH

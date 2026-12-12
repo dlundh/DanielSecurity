@@ -1,18 +1,52 @@
 # DanielSecurity
 
-A security scanner for macOS (14+), written in SwiftUI, for my own apps, websites and AWS backends. It turns what it finds into a fix plan that a coding agent like Claude can work through.
+A security scanner for macOS (14+), written in SwiftUI, that looks at my apps, websites and backends **the way an attacker does**. It starts from nothing but my domains and public app build, maps everything an outsider can find, then safely tries the things an attacker would. Every path that works is reported as an **attack path**, and the results become a fix plan a coding agent like Claude can work through.
 
 ![DanielSecurity: projects sidebar, security score, filters and a prioritized list of findings](docs/screenshot.png)
 
 <sub>Screenshot rendered from made-up demo data with `Scripts/readme_screenshot.sh`.</sub>
 
-Each **project** is something you want to keep secure: an iOS app, a website, an API, or a whole AWS backend. You choose which checks apply to each one. Everything runs on your Mac, and every check is read-only.
+## How it works
+
+**1. Discover (passive).** It builds the map an attacker would build:
+- **Subdomains** from certificate-transparency logs: forgotten staging, admin and old hosts.
+- **Where each host runs:** DNS and published cloud IP ranges (AWS services, Cloudflare, Vercel, Netlify, Azure, Google…), plus HTTP fingerprints (CloudFront, Next.js/OpenNext, WordPress, IIS…).
+- **Your sites' JavaScript bundles:** API endpoints and routes, Cognito pool and client IDs, AppSync keys, S3 buckets, Firebase and Supabase configs, and leaked keys.
+- **Your iOS app build:** the same, extracted from config files and the compiled binary's strings, just as someone who downloads your app can.
+- **Public GitHub code:** files that mention your domains or exact IDs, and any secrets in them.
+
+**2. Verify (safe, read-only, opt-in per project).** It uses what it found exactly as an attacker would:
+- **Cognito identity pool:** trades the pool ID for guest AWS credentials, then checks what they can read (S3, DynamoDB rows, the user list, secrets, Lambda…).
+- **Cognito user pools:** whether login errors reveal which accounts exist, and whether sign-up is open (only in test-account mode, because that probe can create a user).
+- **Discovered APIs:** calls every route found, plus common route names, without logging in. It flags data returned with no login, and APIs that accept a **forged unsigned JWT**.
+- **WebSocket APIs:** whether they accept connections without a login.
+- **S3 buckets:** whether they can be listed anonymously, or are referenced but **unclaimed**, so anyone could register them.
+- **Subdomain takeovers:** dangling CNAMEs and the "not found" pages of S3, GitHub Pages, Heroku, Vercel, Netlify and Azure.
+- **AppSync:** what a public API key can introspect and read.
+- **Firebase:** Realtime Database, Firestore and Storage reachable without a login.
+- **Supabase:** tables readable with the anon key (missing row-level security).
+- **Leaked keys:** checked with the provider's read-only "who am I" call (AWS, Stripe, GitHub, OpenAI, Anthropic, Slack, SendGrid).
+
+**3. Cross-user tests (optional, two test accounts).** It signs in as two ordinary test users and checks:
+- whether user A can read user B's objects (BOLA/IDOR)
+- whether A can reach admin routes
+- whether A can rewrite its own privilege attributes (by writing back the same value)
+- what a logged-in user's AWS role can do
+
+**Rules it follows:**
+- It never uses your own cloud credentials. Outsider calls run unsigned, or with credentials an outsider obtained.
+- It's read-only: GET, list and describe calls with tiny limits. It reports field *names*, never record values.
+- It doesn't guess passwords. The only login attempts are one for a made-up user and your own test accounts.
+- Active tests run only after you confirm you own the targets.
+
+It also runs **hardening checks** on every discovered site: TLS, headers, cookies, CORS, exposed files, outdated libraries, error leakage, login pages served over HTTP, and DNS/email (SPF, DMARC, CAA). The old **inside view** of AWS (read-only checks with your CLI credentials) stays available as an optional step, to explain the root cause of an attack path.
 
 ## What it checks
 
 | Module | Coverage |
 | --- | --- |
-| **AWS** (via the AWS CLI) | IAM (root MFA and keys, users without MFA, old or unused keys, admin users, wildcard and PassRole policies, GitHub OIDC roles without a `sub` condition, Cognito guest roles) · S3 (public policies and ACLs, Block Public Access, TLS-only, CORS) · CloudTrail, GuardDuty (including live findings), Security Hub, Access Analyzer, Config · security groups (whether each is in use), IMDSv1, public EBS and RDS snapshots, RDS · Lambda (deprecated runtimes, secrets in environment variables found by entropy, public Function URLs, public policies) · API Gateway REST/HTTP/WebSocket routes without authorizers, WAF, logging, throttling · AppSync · Cognito pools and clients · DynamoDB · Secrets Manager · KMS · CloudFront · ALB · ECR · SNS/SQS · ACM · OpenSearch · Route 53 dangling records |
+| **Attacker's view** | Everything above: discovery, attack surface map, safe verification, attack paths, cross-user tests |
+| **Inside view: AWS** (optional, your CLI credentials) | IAM (root MFA and keys, users without MFA, old or unused keys, admin users, wildcard and PassRole policies, GitHub OIDC roles without a `sub` condition, Cognito guest roles) · S3 (public policies and ACLs, Block Public Access, TLS-only, CORS) · CloudTrail, GuardDuty (including live findings), Security Hub, Access Analyzer, Config · security groups (whether each is in use), IMDSv1, public EBS and RDS snapshots, RDS · Lambda (deprecated runtimes, secrets in environment variables found by entropy, public Function URLs, public policies) · API Gateway REST/HTTP/WebSocket routes without authorizers, WAF, logging, throttling · AppSync · Cognito pools and clients · DynamoDB · Secrets Manager · KMS · CloudFront · ALB · ECR · SNS/SQS · ACM · OpenSearch · Route 53 dangling records |
 | **Websites & APIs** | TLS certificate expiry, TLS 1.0/1.1, HTTP→HTTPS redirect, HSTS/CSP/clickjacking/nosniff headers, cookie flags, version banners, mixed content, outdated jQuery/Bootstrap/AngularJS/Moment, CORS reflection, exposed `.env`, `.git`, `.vscode/sftp.json`, backups, database dumps, phpinfo, WordPress user list and XML-RPC, Swagger/GraphQL · **auth enforcement** on paths that must require login, **forged `alg=none` JWTs**, stack-trace leakage, excessive data exposure, JWT lifetime, optional rate-limit probe |
 | **DNS & email** | SPF (missing, multiple, `+all`), DMARC (missing, `p=none`), CAA, dangling CNAMEs to 25 takeover-prone services |
 | **iOS app** (.ipa / .xcarchive / .app) | App Transport Security exceptions, URL schemes, file sharing, permissions, Mach-O PIE, stack canaries and encryption, insecure APIs, embedded secrets, Amplify/Cognito config, bundled keys, privacy manifest, provisioning profile |
@@ -38,7 +72,7 @@ Mark any finding as a **False positive** or **Accept risk**, with a reason. Deci
 
 ## Handing fixes to Claude
 
-**Export → Copy for Claude** (⇧⌘C) copies a ready-to-send prompt plus a fix plan built from the findings you've filtered to.
+**Export → Copy for Claude** (⇧⌘C) copies a ready-to-send prompt plus a fix plan built from the findings you've filtered to. Attack paths come first, each with the chain of steps that proves it, and the plan starts with a summary of what an attacker can see.
 - **Tasks:** numbered (SEC-001…), each with a priority, exact locations, the required fix and a "done when" re-scan check.
 - **Grouping:** by where the fix lives (app code, backend, cloud infrastructure, web config, DNS).
 - **Rules for the agent:**
@@ -68,12 +102,12 @@ $APP --list
 $APP --scan MyApp --export fixplan --out FIX_PLAN.md --fail-on high   # exits 1 if anything open is high or worse
 ```
 
-- `DANIELSECURITY_BEARER` sets a test-user access token for the CLI. In the app, the token is kept in your keychain.
+- `DANIELSECURITY_TOKEN_A` / `DANIELSECURITY_TOKEN_B` set the test accounts' tokens for the CLI, and `DANIELSECURITY_BEARER` sets a single test token for the endpoint checks. In the app, passwords and tokens are kept in your keychain.
 - `DANIELSECURITY_HOME` points at a different data folder.
 
 ## How it's built
 
-- `Sources/SecurityCore`: the scanning engine, Foundation only. AWS checks shell out to the AWS CLI through a non-blocking process runner that caps how many run at once. HTTP checks use URLSession, TLS checks use the Security framework and `openssl s_client`, and DNS checks use `dig`.
+- `Sources/SecurityCore`: the scanning engine, Foundation only. `Recon.swift` handles discovery and fingerprinting, and `Attacks.swift` handles safe verification and the test-account checks. AWS checks shell out to the AWS CLI through a non-blocking process runner that caps how many run at once. HTTP checks use URLSession, TLS checks use the Security framework and `openssl s_client`, and DNS checks use `dig`.
 - `Sources/DanielSecurity`: the SwiftUI app and the headless CLI.
 
 Data lives in `~/Library/Application Support/DanielSecurity`: `projects.json`, `decisions/` and `reports/`.

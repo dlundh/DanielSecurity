@@ -47,6 +47,43 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
         public init() {}
     }
 
+    /// Outside-in: what an attacker can discover and do starting from your domains and public app build.
+    public struct Recon: Codable, Hashable, Sendable {
+        public enum Level: String, Codable, CaseIterable, Sendable {
+            case passive = "Passive only"
+            case safe = "Safe verification"
+            case testAccounts = "Safe verification + test accounts"
+        }
+        public var enabled = true
+        public var domains: [String] = []            // root domains you own, e.g. example.com
+        public var certificateLogs = true            // subdomains from certificate transparency
+        public var javascript = true                 // mine front-end bundles for endpoints, IDs, keys
+        public var codeSearch = true                 // public GitHub code mentioning your domains/IDs
+        public var appBuild = true                   // extract endpoints/IDs/keys from the iOS build
+        public var level: Level = .safe
+        public var authorized = false                // "I own or may test these" - required for active tests
+        public var maxHosts = 30
+        public var testUserA = ""                    // usernames; passwords/tokens live in the keychain
+        public var testUserB = ""
+        public var objectPaths: [String] = []        // e.g. /users/{id}, /posts/{postId} for cross-user tests
+        public init() {}
+
+        public var active: Bool { authorized && level != .passive }
+
+        enum CodingKeys: String, CodingKey {
+            case enabled, domains, certificateLogs, javascript, codeSearch, appBuild, level, authorized, maxHosts, testUserA, testUserB, objectPaths
+        }
+
+        public init(from d: Decoder) throws {
+            let c = try d.container(keyedBy: CodingKeys.self)
+            func v<T: Decodable>(_ k: CodingKeys, _ def: T) -> T { ((try? c.decodeIfPresent(T.self, forKey: k)) ?? nil) ?? def }
+            enabled = v(.enabled, true); domains = v(.domains, []); certificateLogs = v(.certificateLogs, true)
+            javascript = v(.javascript, true); codeSearch = v(.codeSearch, true); appBuild = v(.appBuild, true)
+            level = v(.level, .safe); authorized = v(.authorized, false); maxHosts = v(.maxHosts, 30)
+            testUserA = v(.testUserA, ""); testUserB = v(.testUserB, ""); objectPaths = v(.objectPaths, [])
+        }
+    }
+
     public struct Deep: Codable, Hashable, Sendable {
         public var prowler = false
         public var nuclei = false
@@ -62,25 +99,55 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
     public var mobile = Mobile()
     public var source = Source()
     public var deep = Deep()
+    public var recon = Recon()
 
     public init(name: String, kind: Kind) {
         self.name = name
         self.kind = kind
-        switch kind {
-        case .iosApp:
-            mobile.enabled = true; source.enabled = true; endpoints.enabled = true; aws.enabled = true
-        case .website:
-            endpoints.enabled = true; source.enabled = true
-        case .api:
-            endpoints.enabled = true; source.enabled = true; aws.enabled = true
-        case .generic:
-            endpoints.enabled = true
+        // Outside-in first. Inside-the-account AWS checks are an optional confirm step, off by default.
+        recon.enabled = true
+        endpoints.enabled = true
+        if kind == .iosApp { mobile.enabled = true }
+    }
+
+    enum CodingKeys: String, CodingKey { case id, name, kind, aws, endpoints, mobile, source, deep, recon }
+
+    /// Tolerant decoding so projects saved by older versions keep loading.
+    public init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        kind = (try? c.decode(Kind.self, forKey: .kind)) ?? .generic
+        aws = (try? c.decodeIfPresent(AWS.self, forKey: .aws)) ?? AWS()
+        endpoints = (try? c.decodeIfPresent(Endpoints.self, forKey: .endpoints)) ?? Endpoints()
+        mobile = (try? c.decodeIfPresent(Mobile.self, forKey: .mobile)) ?? Mobile()
+        source = (try? c.decodeIfPresent(Source.self, forKey: .source)) ?? Source()
+        deep = (try? c.decodeIfPresent(Deep.self, forKey: .deep)) ?? Deep()
+        if let r = try? c.decodeIfPresent(Recon.self, forKey: .recon) {
+            recon = r
+        } else {
+            // Upgrading from the inside-out version: seed outside-in recon from the configured URLs,
+            // and make the credentialed AWS checks the optional confirm step they now are.
+            recon = Recon()
+            recon.domains = Array(Set(endpoints.baseURLs.compactMap { URL(string: $0.contains("://") ? $0 : "https://" + $0)?.host }
+                .map(Project.apex))).sorted()
+            aws.enabled = false
         }
+    }
+
+    /// example.com for www.example.com / api.example.co.uk -> example.co.uk
+    public static func apex(_ host: String) -> String {
+        let parts = host.lowercased().split(separator: ".").map(String.init)
+        guard parts.count > 2 else { return host.lowercased() }
+        let sld = parts[parts.count - 2], tld = parts[parts.count - 1]
+        let n = (tld.count == 2 && ["co", "com", "net", "org", "gov", "ac", "edu"].contains(sld)) ? 3 : 2
+        return parts.suffix(n).joined(separator: ".")
     }
 
     public var enabledModules: [String] {
         var m: [String] = []
-        if aws.enabled { m.append("AWS") }
+        if recon.enabled { m.append(recon.active ? "Attacker's view" : "Attacker's view (passive)") }
+        if aws.enabled { m.append("AWS inside") }
         if endpoints.enabled { m.append("Endpoints") }
         if mobile.enabled { m.append("iOS app") }
         if source.enabled { m.append("Source") }

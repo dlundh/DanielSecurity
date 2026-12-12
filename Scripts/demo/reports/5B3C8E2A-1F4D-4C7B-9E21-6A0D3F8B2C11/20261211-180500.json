@@ -6,19 +6,6 @@
  "finished": "2026-12-11T18:06:34Z",
  "findings": [
   {
-   "checkID": "web.auth.alg_none",
-   "title": "Endpoint ACCEPTS an unsigned JWT (alg=none)",
-   "severity": "critical",
-   "category": "Endpoints",
-   "resource": "https://api.weathernow.example/v1/me",
-   "evidence": "HTTP 200",
-   "remediation": "JWT verification is broken. Verify the signature against the issuer's JWKS, pin the algorithm, and check iss/aud/exp/token_use (e.g. aws-jwt-verify, jose).",
-   "refs": [
-    "https://github.com/awslabs/aws-jwt-verify"
-   ],
-   "scope": "project"
-  },
-  {
    "checkID": "ios.secret",
    "title": "Stripe live secret key found",
    "severity": "critical",
@@ -224,8 +211,193 @@
    "remediation": "",
    "refs": [],
    "scope": "account"
+  },
+  {
+   "checkID": "attack.identity.guest",
+   "title": "Anyone (no login) can get AWS credentials that can read rows from table weathernow-users (fields: deviceToken, email, homeLocation, userId)",
+   "severity": "critical",
+   "category": "Attack path",
+   "resource": "us-east-1:3f2a9c1e-5b7d-4e8f-9a1b-2c3d4e5f6a7b",
+   "evidence": "Role: arn:aws:sts::123456789012:assumed-role/WeatherNowGuestRole/CognitoIdentityCredentials\nCan: read rows from table weathernow-users\n     list files in s3://weathernow-user-uploads",
+   "remediation": "Scope the role to exactly what the app needs, per user, and turn off guest access if the app doesn't need it.",
+   "refs": [],
+   "scope": "project",
+   "path": [
+    {
+     "label": "Found in",
+     "detail": "app build (awsconfiguration.json)"
+    },
+    {
+     "label": "Identity pool",
+     "detail": "us-east-1:3f2a\u20266a7b"
+    },
+    {
+     "label": "GetCredentialsForIdentity",
+     "detail": "no login needed \u2192 AWS keys"
+    },
+    {
+     "label": "Signed in to AWS as",
+     "detail": "WeatherNowGuestRole"
+    },
+    {
+     "label": "Can",
+     "detail": "read rows from weathernow-users"
+    }
+   ]
+  },
+  {
+   "checkID": "attack.api.bola",
+   "title": "User A can read user B's data at /v1/locations/{id}",
+   "severity": "critical",
+   "category": "Attack path",
+   "resource": "https://api.weathernow.example/v1/locations/8f14e45f",
+   "evidence": "Request for B's object with A's token returned 200 with B's data (lat, lng, label, userId)",
+   "remediation": "Check ownership on every object access (OWASP API1 - BOLA).",
+   "refs": [],
+   "scope": "project",
+   "path": [
+    {
+     "label": "Log in as test user A",
+     "detail": "ordinary account"
+    },
+    {
+     "label": "Learn B's id",
+     "detail": "from B's own responses"
+    },
+    {
+     "label": "GET /v1/locations/{id} with B's id",
+     "detail": "200 - B's data returned to A"
+    }
+   ]
+  },
+  {
+   "checkID": "attack.takeover",
+   "title": "Subdomain status.weathernow.example can be taken over (GitHub Pages)",
+   "severity": "critical",
+   "category": "Attack path",
+   "resource": "status.weathernow.example",
+   "evidence": "status.weathernow.example \u2192 weathernow.github.io; page says 'There isn't a GitHub Pages site here'",
+   "remediation": "Delete the DNS record or re-add the custom domain to your Pages repo.",
+   "refs": [],
+   "scope": "project",
+   "path": [
+    {
+     "label": "Found via",
+     "detail": "Certificate logs"
+    },
+    {
+     "label": "CNAME",
+     "detail": "weathernow.github.io"
+    },
+    {
+     "label": "Response",
+     "detail": "unclaimed GitHub Pages resource"
+    }
+   ]
   }
  ],
  "log": [],
- "cancelled": false
+ "cancelled": false,
+ "surface": {
+  "hosts": [
+   {
+    "name": "weathernow.example",
+    "addresses": [
+     "203.0.113.10"
+    ],
+    "cname": "",
+    "provider": "AWS",
+    "services": [
+     "CloudFront",
+     "Next.js"
+    ],
+    "status": 200,
+    "title": "WeatherNow",
+    "source": "Your domain"
+   },
+   {
+    "name": "api.weathernow.example",
+    "addresses": [
+     "203.0.113.20"
+    ],
+    "cname": "d-abc123.execute-api.us-east-1.amazonaws.com",
+    "provider": "AWS",
+    "services": [
+     "API Gateway"
+    ],
+    "status": 403,
+    "title": "",
+    "source": "Certificate logs"
+   },
+   {
+    "name": "staging.weathernow.example",
+    "addresses": [
+     "203.0.113.30"
+    ],
+    "cname": "",
+    "provider": "AWS",
+    "services": [
+     "EC2",
+     "nginx"
+    ],
+    "status": 200,
+    "title": "WeatherNow (staging)",
+    "source": "Certificate logs"
+   },
+   {
+    "name": "status.weathernow.example",
+    "addresses": [],
+    "cname": "weathernow.github.io",
+    "provider": "GitHub",
+    "services": [
+     "GitHub Pages"
+    ],
+    "status": 404,
+    "title": "Site not found",
+    "source": "Certificate logs"
+   }
+  ],
+  "artifacts": [
+   {
+    "kind": "Cognito identity pool",
+    "value": "us-east-1:3f2a9c1e-5b7d-4e8f-9a1b-2c3d4e5f6a7b",
+    "source": "app build (awsconfiguration.json)"
+   },
+   {
+    "kind": "Cognito user pool",
+    "value": "us-east-1_Ab12Cd34E",
+    "source": "app build (awsconfiguration.json)"
+   },
+   {
+    "kind": "API endpoint",
+    "value": "https://api.weathernow.example",
+    "source": "main-3f9a.js on weathernow.example"
+   },
+   {
+    "kind": "S3 bucket",
+    "value": "weathernow-user-uploads",
+    "source": "app build (WeatherNow)"
+   },
+   {
+    "kind": "API path",
+    "value": "/v1/locations/{id}",
+    "source": "app build (WeatherNow)"
+   },
+   {
+    "kind": "API path",
+    "value": "/v1/alerts",
+    "source": "main-3f9a.js on weathernow.example"
+   }
+  ],
+  "stack": [
+   "API Gateway",
+   "Amazon Cognito",
+   "Amazon S3",
+   "AWS",
+   "CloudFront",
+   "GitHub Pages",
+   "Next.js",
+   "nginx"
+  ]
+ }
 }

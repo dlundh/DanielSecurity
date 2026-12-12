@@ -144,8 +144,8 @@ final class WebScanner: @unchecked Sendable {
         let res = await http.fetch(u, method: "HEAD")
         if let err = res.error {
             if err.contains("[-120") || err.contains("[-1201]") || err.contains("[-1202]") || err.contains("[-1203]") || err.contains("[-1204]") {
-                add("web.tls.invalid", "TLS certificate fails verification", .critical, host, ev: err,
-                    fix: "Fix the certificate chain or hostname. Apps refuse to connect - or someone 'fixed' it by turning validation off.")
+                add("web.tls.invalid", "TLS certificate isn't valid for \(host)", .high, host, ev: err,
+                    fix: "Install a valid certificate for this exact hostname (Let's Encrypt in Plesk/cPanel, ACM on AWS). Visitors get a warning they learn to click through, which makes interception and look-alike phishing much easier - and apps refuse to connect.")
             } else {
                 add("web.reach", "Target isn't reachable", .info, u.absoluteString, ev: err)
             }
@@ -192,8 +192,12 @@ final class WebScanner: @unchecked Sendable {
         guard let st = res.status else { return }  // port 80 closed is fine
         if [301, 302, 307, 308].contains(st), res.headers["location"]?.hasPrefix("https://") == true { return }
         if st < 400 {
-            add("web.http.no_redirect", "Plain HTTP is served without redirecting to HTTPS", .medium, u.host ?? "", ev: "HTTP \(st)",
-                fix: "Redirect all HTTP to HTTPS (or close port 80).")
+            let login = res.text.range(of: #"type\s*=\s*["']?password"#, options: [.regularExpression, .caseInsensitive]) != nil
+            add(login ? "web.http.login" : "web.http.no_redirect",
+                login ? "Login page is served over plain HTTP" : "Plain HTTP is served without redirecting to HTTPS",
+                login ? .high : .medium, u.host ?? "", ev: "http://\(u.host ?? "")/ → HTTP \(st)" + (login ? " with a password field" : ""),
+                fix: login ? "Passwords typed on this page travel unencrypted (readable on any shared Wi-Fi). Redirect HTTP to HTTPS and add HSTS."
+                           : "Redirect all HTTP to HTTPS (or close port 80).")
         }
     }
 
@@ -596,10 +600,13 @@ struct DNSChecks {
         "zendesk.com", "helpscoutdocs.com", "webflow.io", "framer.app",
     ]
 
-    func run(host: String) async {
-        let apex = DNSChecks.apex(host)
-        // Dangling CNAME -> subdomain takeover
-        let cname = (await dig(["+short", "CNAME", host])).trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+    /// Dangling CNAMEs to third-party services (subdomain takeover), for many hosts.
+    func takeoverOnly(_ hosts: [String]) async {
+        for h in hosts { await danglingCNAME(h) }
+    }
+
+    func danglingCNAME(_ host: String) async {
+        let cname = (await dig(["+short", "CNAME", host])).trimmed.split(separator: "\n").first.map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: ".")) } ?? ""
         if !cname.isEmpty, DNSChecks.takeoverServices.contains(where: { cname.lowercased().hasSuffix($0) || cname.lowercased().contains($0) }) {
             let status = (await dig(["+noall", "+comments", "A", cname])).firstMatch(#"(?<=status: )[A-Z]+"#) ?? ""
             if status == "NXDOMAIN" {
@@ -608,6 +615,11 @@ struct DNSChecks {
                     refs: ["https://github.com/EdOverflow/can-i-take-over-xyz"])
             }
         }
+    }
+
+    func run(host: String) async {
+        let apex = DNSChecks.apex(host)
+        await danglingCNAME(host)
         // Email spoofing protection (applies even if the domain sends no mail)
         let spf = await txt(apex).filter { $0.lowercased().hasPrefix("v=spf1") }
         if spf.isEmpty {

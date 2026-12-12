@@ -7,6 +7,10 @@ struct ProjectEditor: View {
     @State var project: Project
     let isNew: Bool
     @State private var token = ""
+    @State private var passA = ""
+    @State private var tokenA = ""
+    @State private var passB = ""
+    @State private var tokenB = ""
     @State private var profiles: [String] = []
     private let tools = DeepScan.available
     private let hasAWSCLI = Shell.which("aws") != nil
@@ -20,6 +24,8 @@ struct ProjectEditor: View {
         VStack(spacing: 0) {
             Form {
                 general
+                recon
+                if project.recon.level == .testAccounts { testAccounts }
                 aws
                 endpoints
                 mobile
@@ -47,12 +53,16 @@ struct ProjectEditor: View {
         .onAppear {
             profiles = AWSProfiles.list()
             token = Keychain.load(project.id) ?? ""
+            passA = Keychain.get(project.id, "A-password"); tokenA = Keychain.get(project.id, "A-token")
+            passB = Keychain.get(project.id, "B-password"); tokenB = Keychain.get(project.id, "B-token")
         }
     }
 
     func save(scan: Bool) {
         project.name = project.name.trimmingCharacters(in: .whitespaces)
         Keychain.save(project.id, token.trimmingCharacters(in: .whitespacesAndNewlines))
+        Keychain.set(project.id, "A-password", passA); Keychain.set(project.id, "A-token", tokenA.trimmingCharacters(in: .whitespacesAndNewlines))
+        Keychain.set(project.id, "B-password", passB); Keychain.set(project.id, "B-token", tokenB.trimmingCharacters(in: .whitespacesAndNewlines))
         model.save(project)
         dismiss()
         if scan { model.scan(project.id) }
@@ -69,13 +79,79 @@ struct ProjectEditor: View {
         } header: {
             Text(isNew ? "New project" : "Project")
         } footer: {
-            Text("A project is anything you want to keep secure: an iOS app, a website, an API, or an AWS backend. Turn on only the checks that apply.")
+            Text("A project is anything you want to keep secure: an iOS app, a website, an API or a backend. DanielSecurity looks at it the way an attacker would: starting from your domains and public app build, with no inside access.")
         }
+    }
+
+    var recon: some View {
+        Section {
+            Toggle("Map and test the attack surface", isOn: $project.recon.enabled)
+            if project.recon.enabled {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Domains you own (one per line)")
+                    LinesEditor(items: $project.recon.domains, placeholder: "example.com\nexample.app", height: 52)
+                }
+                Toggle("Find subdomains in certificate logs", isOn: $project.recon.certificateLogs)
+                Toggle("Mine your sites' JavaScript for endpoints, IDs and keys", isOn: $project.recon.javascript)
+                Toggle("Search public GitHub code for your domains and IDs", isOn: $project.recon.codeSearch)
+                HStack {
+                    Toggle("Read the iOS app build", isOn: $project.recon.appBuild)
+                    if project.recon.appBuild {
+                        TextField("", text: $project.mobile.ipaPath, prompt: Text(".ipa / .xcarchive"))
+                        Button("Choose…") { if let p = choosePath(directories: false, types: ["ipa", "xcarchive", "app"]) { project.mobile.ipaPath = p } }
+                    }
+                }
+                Picker("When something is found", selection: $project.recon.level) {
+                    Text("Only observe").tag(Project.Recon.Level.passive)
+                    Text("Try it, read-only (safe verification)").tag(Project.Recon.Level.safe)
+                    Text("Safe verification + two test accounts").tag(Project.Recon.Level.testAccounts)
+                }
+                Toggle(isOn: $project.recon.authorized) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("I own these domains and apps, or am authorised to test them")
+                        Text("Required before anything beyond passive observation runs.").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        } header: {
+            Text("Attacker's view")
+        } footer: {
+            if project.recon.enabled {
+                Text("Safe verification uses what it finds the way an attacker would - e.g. trading a Cognito identity pool ID for guest AWS keys and seeing what they can read, checking open sign-up, calling APIs without a login, listing buckets, validating leaked keys. It is read-only: no password guessing, nothing created or changed. It never uses your own AWS credentials.")
+            }
+        }
+    }
+
+    var testAccounts: some View {
+        Section {
+            accountRow("A", $project.recon.testUserA, $passA, $tokenA)
+            accountRow("B", $project.recon.testUserB, $passB, $tokenB)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Object paths to test across users (optional)")
+                LinesEditor(items: $project.recon.objectPaths, placeholder: "/users/{id}\n/posts/{postId}", height: 52)
+            }
+        } header: {
+            Text("Test accounts")
+        } footer: {
+            Text("Create two ordinary users in your app, each with a little data. DanielSecurity signs in as both and checks whether A can read B's data, reach admin routes, or raise its own privileges (only same-value writes to A's own profile). Passwords and tokens are kept in your keychain. If your app only allows SRP sign-in, paste a token instead.")
+        }
+    }
+
+    func accountRow(_ label: String, _ user: Binding<String>, _ pass: Binding<String>, _ tok: Binding<String>) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("User \(label)").font(.headline)
+            HStack {
+                TextField("Username / email", text: user)
+                SecureField("Password", text: pass)
+            }
+            SecureField("…or ID/access token", text: tok)
+        }
+        .padding(.vertical, 2)
     }
 
     var aws: some View {
         Section {
-            Toggle("Check AWS configuration", isOn: $project.aws.enabled)
+            Toggle("Also check from inside my AWS account (optional)", isOn: $project.aws.enabled)
             if project.aws.enabled {
                 if !hasAWSCLI {
                     Label("AWS CLI not found. Install it with `brew install awscli`.", systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
@@ -99,11 +175,11 @@ struct ProjectEditor: View {
                 }
             }
         } header: {
-            Text("AWS")
+            Text("Inside view (optional)")
         } footer: {
-            if project.aws.enabled {
-                Text("Uses the AWS CLI's read-only Describe/List/Get calls. Best with an identity that has only the SecurityAudit and ViewOnlyAccess managed policies.")
-            }
+            Text(project.aws.enabled
+                 ? "Uses your AWS CLI credentials for read-only Describe/List/Get calls, to explain the root cause of attack paths and catch misconfigurations that aren't reachable yet. Best with an identity that has only SecurityAudit + ViewOnlyAccess."
+                 : "Off: the scan sees only what an outsider can. Turn on to confirm root causes with your own read-only AWS access.")
         }
     }
 
@@ -126,7 +202,7 @@ struct ProjectEditor: View {
 
     var mobile: some View {
         Section {
-            Toggle("Analyse an iOS app build", isOn: $project.mobile.enabled)
+            Toggle("Check the app build's hardening (ATS, binary protections, privacy manifest)", isOn: $project.mobile.enabled)
             if project.mobile.enabled {
                 HStack {
                     TextField("IPA / .xcarchive / .app", text: $project.mobile.ipaPath, prompt: Text("~/Desktop/MyApp.ipa"))

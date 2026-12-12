@@ -1,0 +1,733 @@
+import Foundation
+
+// Safe verification: use what an outsider discovered the way an attacker would, and record every
+// working chain as an attack path. Rules:
+//   - never uses your own AWS credentials (AWS CLI runs unsigned or with credentials an outsider obtained)
+//   - read-only: GET/list/describe calls with tiny limits; reports field NAMES, never record values
+//   - no password guessing; the only login attempts are one for a made-up user and your own test accounts
+//   - the only writes are no-op updates of a test account's own attributes (same value back)
+
+struct AWSCreds { var key: String; var secret: String; var session: String }
+
+final class Attacks: @unchecked Sendable {
+    let r: Reporter
+    let ctx: ReconContext
+    let cfg: Project.Recon
+    let secrets: ScanSecrets
+    let http = HTTPClient()
+    let aws = Shell.which("aws")
+    var signupOpen: [String: Bool] = [:]          // pool -> open
+    private var requests = 0
+    private let lock = NSLock()
+
+    init(reporter: Reporter, ctx: ReconContext, config: Project.Recon, secrets: ScanSecrets) {
+        r = reporter
+        self.ctx = ctx
+        cfg = config
+        self.secrets = secrets
+    }
+
+    func attack(_ id: String, _ title: String, _ sev: Severity, _ res: String, ev: String = "", fix: String = "",
+                refs: [String] = [], path: [PathStep]) {
+        r.add(Finding(id, title, sev, sev == .pass ? .attack : (sev == .info ? .exposure : .attack), resource: res, evidence: ev, fix: fix, refs: refs, path: path))
+    }
+
+    func budget() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        requests += 1
+        return requests <= 600
+    }
+
+    /// AWS CLI as an outsider: unsigned, or signed with credentials an outsider obtained. Never your profile.
+    func outsider(_ args: [String], region: String?, creds: AWSCreds? = nil) async -> (J?, String) {
+        guard let aws else { return (nil, "aws CLI not installed") }
+        var a = args + ["--output", "json", "--no-cli-pager"]
+        if let region { a += ["--region", region] }
+        var env: [String: String] = [:]
+        if let c = creds {
+            env = ["AWS_ACCESS_KEY_ID": c.key, "AWS_SECRET_ACCESS_KEY": c.secret]
+            if !c.session.isEmpty { env["AWS_SESSION_TOKEN"] = c.session }
+        } else {
+            a.append("--no-sign-request")
+        }
+        let res = await Shell.run(aws, a, timeout: 40, env: env)
+        if res.status == 0 {
+            return ((try? JSONSerialization.jsonObject(with: res.stdout)) as? J ?? [:], "")
+        }
+        let code = res.stderr.firstMatch(#"(?<=An error occurred \()[A-Za-z0-9.]+(?=\))"#) ?? "Error"
+        return (nil, code + ": " + String(res.stderr.trimmed.components(separatedBy: "operation: ").last?.prefix(200) ?? ""))
+    }
+
+    static func region(of id: String) -> String { id.firstMatch(Extract.region) ?? "us-east-1" }
+
+    func src(_ kind: Found.Kind, _ value: String) -> String {
+        ctx.all(kind).first { $0.value == value }?.source ?? "public client code"
+    }
+
+    // MARK: run
+
+    func run(from p0: Double, to p1: Double) async {
+        let span = p1 - p0
+        let steps: [(String, () async -> Void)] = [
+            ("leaked keys", validateSecrets), ("Cognito user pools", cognitoUserPools), ("Cognito identity pools", identityPools),
+            ("S3 buckets", buckets), ("takeovers", takeovers), ("APIs without login", unauthenticatedAPIs), ("WebSockets", websockets), ("AppSync", appsync),
+            ("Firebase", firebase), ("Supabase", supabase),
+        ]
+        for (i, (name, step)) in steps.enumerated() {
+            if r.cancelled { return }
+            r.stage("Attacker's view · trying \(name)", p0 + span * 0.8 * Double(i) / Double(steps.count))
+            await step()
+        }
+        if cfg.level == .testAccounts && !r.cancelled {
+            r.stage("Attacker's view · cross-user tests with test accounts", p0 + span * 0.85)
+            await TestAccounts(attacks: self).run()
+        }
+    }
+
+    // MARK: Leaked secrets
+
+    func validateSecrets() async {
+        for f in ctx.all(.secret) {
+            let type = f.extra["type"] ?? "Secret"
+            let fromPublic = f.source.hasPrefix("public GitHub") || f.source.contains(".js") || f.source.hasPrefix("HTML") || f.source.hasPrefix("app build")
+            var live: Bool? = nil
+            var detail = ""
+            switch type {
+            case "AWS access key ID":
+                if let sec = f.extra["secretKey"] {
+                    let (j, err) = await outsider(["sts", "get-caller-identity"], region: "us-east-1", creds: AWSCreds(key: f.value, secret: sec, session: ""))
+                    live = j != nil
+                    detail = j?.s("Arn") ?? err
+                }
+            case "Stripe live secret key", "Stripe restricted key":
+                (live, detail) = await probe("https://api.stripe.com/v1/balance", ["Authorization": "Bearer \(f.value)"])
+            case "GitHub token":
+                (live, detail) = await probe("https://api.github.com/user", ["Authorization": "Bearer \(f.value)", "User-Agent": "DanielSecurity"])
+            case "OpenAI API key":
+                (live, detail) = await probe("https://api.openai.com/v1/models", ["Authorization": "Bearer \(f.value)"])
+            case "Anthropic API key":
+                (live, detail) = await probe("https://api.anthropic.com/v1/models", ["x-api-key": f.value, "anthropic-version": "2023-06-01"])
+            case "SendGrid key":
+                (live, detail) = await probe("https://api.sendgrid.com/v3/scopes", ["Authorization": "Bearer \(f.value)"])
+            case "Slack token":
+                (live, detail) = await probe("https://slack.com/api/auth.test", ["Authorization": "Bearer \(f.value)"], okMarker: "\"ok\":true")
+            default: break
+            }
+            if live == false && type != "JWT" {
+                attack("attack.secret.dead", "\(type) exposed in \(f.source) (no longer valid)", .low, f.source, ev: Secrets.mask(f.value),
+                       fix: "It's revoked, but remove it from the code/history anyway so the next one doesn't end up there too.",
+                       path: [PathStep("Found in", f.source), PathStep("Tested", "Rejected by the provider")])
+                continue
+            }
+            attack("attack.secret", live == true ? "LIVE \(type) exposed to the public" : "\(type) exposed to the public",
+                   live == true || fromPublic ? .critical : .high, f.source,
+                   ev: Secrets.mask(f.value) + (detail.isEmpty ? "" : " · \(detail)"),
+                   fix: "Revoke/rotate it at the provider now, then remove it from the client/repo (and git history). Anything shipped in an app, a website bundle or a public repo is readable by anyone. Call the provider from your backend instead.",
+                   path: [PathStep("Found in", f.source)] + (live == true ? [PathStep("Validated", "Provider accepted it: \(detail)")] : []))
+        }
+        for g in ctx.all(.googleKey) {
+            attack("attack.googlekey", "Google API key in public client code", .info, g.source, ev: Secrets.mask(g.value),
+                   fix: "Normal for Maps/Firebase clients, but restrict it in Google Cloud Console to your bundle ID / website referrers and only the APIs you use, or anyone can bill usage to you.",
+                   path: [PathStep("Found in", g.source)])
+        }
+    }
+
+    func probe(_ url: String, _ headers: [String: String], okMarker: String? = nil) async -> (Bool?, String) {
+        let res = await http.fetch(URL(string: url)!, headers: headers, timeout: 12)
+        guard let st = res.status else { return (nil, "") }
+        if let m = okMarker { return (res.text.contains(m), "HTTP \(st)") }
+        return (st == 200 ? true : (st == 401 || st == 403) ? false : nil, "HTTP \(st)")
+    }
+
+    // MARK: Cognito user pools
+
+    func poolClientPairs() -> [(pool: String, client: String, source: String)] {
+        let pools = ctx.all(.userPool), clients = ctx.all(.appClient)
+        var pairs: [(String, String, String)] = []
+        for c in clients {
+            if let p = c.extra["pool"] { pairs.append((p, c.value, c.source)); continue }
+            for p in pools { pairs.append((p.value, c.value, c.source)) }
+        }
+        var seen = Set<String>()
+        return pairs.filter { seen.insert($0.0 + $0.1).inserted }.prefix(8).map { ($0.0, $0.1, $0.2) }
+    }
+
+    func cognitoUserPools() async {
+        for (pool, client, source) in poolClientPairs() {
+            let region = Attacks.region(of: pool)
+            let probeUser = "danielsecurity-probe-\(UUID().uuidString.prefix(8).lowercased())@example.invalid"
+            let base = [PathStep("Found in", source), PathStep("Pool / client", "\(pool) / \(client)")]
+            // Is self sign-up open? The only conclusive probe uses a password that passes the API's 6-character minimum,
+            // which would create an (unconfirmable) user if the pool's policy were very weak - so it only runs when
+            // test data is allowed (test-account mode). Otherwise it's reported as untested.
+            if cfg.level == .testAccounts {
+                let (j, err) = await outsider(["cognito-idp", "sign-up", "--client-id", client, "--username", probeUser, "--password", "aaaaaa"], region: region)
+                if err.contains("ResourceNotFound") || err.contains("does not exist") { continue }
+                if err.contains("SECRET_HASH") || err.lowercased().contains("secret hash") {
+                    attack("attack.cognito.secret_client", "App client requires a secret (can't be used from outside)", .pass, pool, path: base)
+                    continue
+                }
+                if err.contains("NotAuthorizedException") && err.lowercased().contains("signup is not permitted") {
+                    signupOpen[pool] = false
+                    attack("attack.cognito.signup_closed", "Self sign-up is closed on \(pool)", .pass, pool, path: base)
+                } else if j != nil || err.contains("InvalidPasswordException") || err.contains("UsernameExistsException") {
+                    signupOpen[pool] = true
+                    attack("attack.cognito.signup_open", "Anyone can create an account in \(pool)", j != nil ? .medium : .info, pool,
+                           ev: j != nil ? "The probe user \(probeUser) was CREATED with the password 'aaaaaa' - the pool's password policy is very weak. Delete this unconfirmed user."
+                                        : "SignUp is accepted by the pool (the probe was stopped by the password policy).",
+                           fix: (j != nil ? "Strengthen the password policy (length 10+). " : "")
+                            + "Open sign-up is normal for consumer apps. It means every 'logged-in user' permission (authenticated IAM role, APIs that only check for a valid token) is effectively public - DanielSecurity tests those paths with the test accounts.",
+                           path: base + [PathStep("SignUp (no login)", "accepted by the pool")])
+                } else {
+                    r.note("Recon: sign-up probe on \(client): \(err.prefix(140))")
+                }
+            } else {
+                r.add(Finding("attack.cognito.signup_untested", "Whether anyone can sign up to \(pool) wasn't tested", .info, .exposure, resource: pool,
+                              fix: "The only conclusive test could create a user, so it runs only in test-account mode. If your app has a public sign-up screen, assume anyone can get a logged-in token.",
+                              path: base))
+            }
+            // User enumeration: one login attempt for a user that cannot exist.
+            let (_, e2) = await outsider(["cognito-idp", "initiate-auth", "--client-id", client, "--auth-flow", "USER_PASSWORD_AUTH",
+                                          "--auth-parameters", "USERNAME=\(probeUser),PASSWORD=Not-A-Real-Password-1!"], region: region)
+            if e2.contains("UserNotFoundException") {
+                attack("attack.cognito.user_enum", "Attackers can check whether any email has an account (user enumeration)", .medium, pool,
+                       ev: "Login for a made-up user returns UserNotFoundException instead of a generic error",
+                       fix: "Set PreventUserExistenceErrors = ENABLED on the app client. Enumeration feeds credential-stuffing and targeted phishing.",
+                       refs: ["https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-user-pool-managing-errors.html"],
+                       path: base + [PathStep("InitiateAuth", "made-up user → 'user does not exist'")])
+            } else if e2.contains("NotAuthorizedException") {
+                attack("attack.cognito.no_enum", "Login errors don't reveal which accounts exist", .pass, pool, path: base)
+            } else {
+                r.note("Recon: user-enumeration probe on \(client) not conclusive: \(e2.prefix(140))")
+            }
+        }
+    }
+
+    // MARK: Cognito identity pools -> AWS credentials
+
+    func identityPools() async {
+        for f in ctx.all(.identityPool).prefix(4) {
+            let region = Attacks.region(of: f.value)
+            let base = [PathStep("Found in", f.source), PathStep("Identity pool", f.value)]
+            let (idj, err) = await outsider(["cognito-identity", "get-id", "--identity-pool-id", f.value], region: region)
+            guard let identity = idj?.str("IdentityId") else {
+                if err.contains("NotAuthorized") || err.lowercased().contains("unauthenticated") {
+                    attack("attack.identity.guest_off", "Guest (unauthenticated) AWS access is off for \(f.value)", .pass, f.value, path: base)
+                } else {
+                    r.note("Recon: get-id for \(f.value): \(err.prefix(120))")
+                }
+                continue
+            }
+            let (cj, err2) = await outsider(["cognito-identity", "get-credentials-for-identity", "--identity-id", identity], region: region)
+            guard let c = cj?.d("Credentials"), let key = c.str("AccessKeyId") else {
+                r.note("Recon: guest credentials for \(f.value): \(err2.prefix(120))")
+                continue
+            }
+            let creds = AWSCreds(key: key, secret: c.s("SecretKey"), session: c.s("SessionToken"))
+            await reportCredentials(creds, region: region, who: "anyone (no login)",
+                                    path: base + [PathStep("GetId + GetCredentialsForIdentity", "no login needed → temporary AWS keys")],
+                                    resource: f.value, idPrefix: "attack.identity.guest")
+        }
+    }
+
+    /// Probe what a set of outsider-obtained AWS credentials can read. Read-only, tiny limits.
+    func reportCredentials(_ creds: AWSCreds, region: String, who: String, path: [PathStep], resource: String, idPrefix: String) async {
+        let me = await outsider(["sts", "get-caller-identity"], region: region, creds: creds).0?.s("Arn") ?? "?"
+        var can: [(Severity, String)] = []
+        func ok(_ args: [String], _ reg: String? = nil) async -> J? { await outsider(args, region: reg ?? region, creds: creds).0 }
+        if let j = await ok(["s3api", "list-buckets"]) { can.append((.high, "list all \(j.a("Buckets").count) S3 buckets in the account")) }
+        for b in ctx.all(.bucket).prefix(6) {
+            if let j = await ok(["s3api", "list-objects-v2", "--bucket", b.value, "--max-items", "3"]) {
+                can.append((.high, "list files in s3://\(b.value) (e.g. \(j.a("Contents").first?.s("Key") ?? "-"))"))
+            }
+        }
+        if let j = await ok(["dynamodb", "list-tables"]) {
+            let tables = j.strings("TableNames")
+            can.append((.medium, "list \(tables.count) DynamoDB tables"))
+            for t in tables.prefix(6) {
+                if let s = await ok(["dynamodb", "scan", "--table-name", t, "--limit", "1", "--max-items", "1"]), let item = s.a("Items").first {
+                    can.append((.critical, "read rows from table \(t) (fields: \(item.keys.sorted().prefix(8).joined(separator: ", ")))"))
+                }
+            }
+        }
+        for p in ctx.all(.userPool).prefix(3) {
+            if let j = await ok(["cognito-idp", "list-users", "--user-pool-id", p.value, "--limit", "1"], Attacks.region(of: p.value)), !j.a("Users").isEmpty {
+                can.append((.critical, "list user accounts (emails/phones) in \(p.value)"))
+            }
+        }
+        if let j = await ok(["secretsmanager", "list-secrets", "--max-items", "5"]) { can.append((.high, "list \(j.a("SecretList").count)+ secret names")) }
+        if let j = await ok(["ssm", "describe-parameters", "--max-items", "5"]) { can.append((.medium, "list \(j.a("Parameters").count)+ SSM parameters")) }
+        if let j = await ok(["lambda", "list-functions", "--max-items", "5"]) { can.append((.medium, "list \(j.a("Functions").count)+ Lambda functions and their settings")) }
+        if await ok(["iam", "list-roles", "--max-items", "3"]) != nil { can.append((.medium, "enumerate IAM roles")) }
+        if await ok(["appsync", "list-graphql-apis"]) != nil { can.append((.low, "list AppSync APIs")) }
+        if await ok(["sns", "list-topics"]) != nil { can.append((.low, "list SNS topics")) }
+
+        let worst = can.map { $0.0 }.min() ?? .low
+        let role = me.components(separatedBy: "assumed-role/").last?.components(separatedBy: "/").first ?? me
+        let caps = can.map { $0.1 }
+        let Who = who.prefix(1).uppercased() + who.dropFirst()
+        attack(idPrefix, caps.isEmpty
+               ? "\(Who) can get AWS credentials (role \(role) - no extra access found)"
+               : "\(Who) can get AWS credentials that can \(caps.first!)",
+               caps.isEmpty ? .low : worst, resource,
+               ev: "Role: \(me)\nCan: " + (caps.isEmpty ? "nothing beyond identity calls (tested S3, DynamoDB, Cognito, Secrets Manager, SSM, Lambda, IAM, AppSync, SNS)" : caps.joined(separator: "\n     ")),
+               fix: caps.isEmpty
+                ? "Fine as long as the role stays this narrow. If guest access isn't needed, turn off unauthenticated identities on the pool."
+                : "Scope the role to exactly what the app needs, per user: e.g. S3 access only to `private/${cognito-identity.amazonaws.com:sub}/*`, DynamoDB only with a `dynamodb:LeadingKeys` condition on the user's id, and no list/scan on whole tables or user pools. Turn off guest access if the app doesn't need it.",
+               refs: ["https://docs.aws.amazon.com/cognito/latest/developerguide/iam-roles.html",
+                      "https://docs.aws.amazon.com/cognito/latest/developerguide/role-based-access-control.html"],
+               path: path + [PathStep("Signed in to AWS as", role)] + caps.prefix(4).map { PathStep("Can", $0) })
+    }
+
+    // MARK: S3 from outside
+
+    func buckets() async {
+        for b in ctx.all(.bucket).prefix(12) {
+            guard budget() else { return }
+            let url = URL(string: "https://s3.amazonaws.com/\(b.value)/?list-type=2&max-keys=3")!
+            var res = await http.fetch(url, timeout: 10)
+            if res.status == 301, let ep = res.text.firstMatch(#"(?<=<Endpoint>)[^<]+"#), let u2 = URL(string: "https://\(ep)/\(b.value)/?list-type=2&max-keys=3") {
+                res = await http.fetch(u2, timeout: 10)
+            }
+            let base = [PathStep("Found in", b.source), PathStep("Bucket", b.value)]
+            if res.status == 200 && res.text.contains("<ListBucketResult") {
+                let keys = res.text.allMatches(#"(?<=<Key>)[^<]+"#).map { $0.0 }
+                attack("attack.s3.list", "Anyone can list the files in s3://\(b.value)", .high, b.value, ev: "e.g. " + keys.prefix(3).joined(separator: ", "),
+                       fix: "Remove public s3:ListBucket (and s3:GetObject unless the files are meant to be public), serve through CloudFront with Origin Access Control, and turn on Block Public Access.",
+                       path: base + [PathStep("GET (no login)", "bucket listing returned")])
+            } else if res.status == 404 && res.text.contains("NoSuchBucket") {
+                attack("attack.s3.takeover", "Your app/site references s3://\(b.value), which doesn't exist - anyone can create it", .critical, b.value,
+                       fix: "Create the bucket in your account right away (or remove the reference). Whoever registers it controls the files your app/site loads from it.",
+                       refs: ["https://github.com/EdOverflow/can-i-take-over-xyz"],
+                       path: base + [PathStep("GET", "NoSuchBucket - the name is unclaimed")])
+            } else if res.status == 403 {
+                attack("attack.s3.private", "s3://\(b.value) doesn't allow anonymous listing", .pass, b.value, path: base)
+            }
+        }
+    }
+
+    // MARK: Subdomain takeover fingerprints
+
+    func takeovers() async {
+        let hosts = ctx.locked { ctx.hosts.values.filter { !$0.cname.isEmpty } }
+        let sigs: [(String, String, String)] = [
+            ("NoSuchBucket", "S3", "Create the bucket with that exact name in your account, or delete the DNS record."),
+            ("There isn't a GitHub Pages site here", "GitHub Pages", "Delete the DNS record or re-add the custom domain to your Pages repo."),
+            ("no-such-app", "Heroku", "Delete the DNS record or re-create the Heroku app with this domain."),
+            ("No such app", "Heroku", "Delete the DNS record or re-create the Heroku app with this domain."),
+            ("DEPLOYMENT_NOT_FOUND", "Vercel", "Delete the DNS record or attach the domain to a Vercel project."),
+            ("Not Found - Request ID", "Netlify", "Delete the DNS record or attach the domain to a Netlify site."),
+            ("The specified bucket does not exist", "S3", "Create the bucket in your account or delete the DNS record."),
+            ("404 Web Site not found", "Azure", "Delete the DNS record or re-create the Azure resource."),
+        ]
+        await DNSChecks(reporter: r).takeoverOnly(hosts.map { $0.name })
+        for h in hosts.prefix(40) {
+            guard budget() else { return }
+            for scheme in ["https", "http"] {
+                let res = await http.fetch(URL(string: "\(scheme)://\(h.name)/")!, timeout: 8)
+                guard let _ = res.status else { continue }
+                if let sig = sigs.first(where: { res.text.contains($0.0) }) {
+                    attack("attack.takeover", "Subdomain \(h.name) can be taken over (\(sig.1))", .critical, h.name,
+                           ev: "\(h.name) → \(h.cname); page says '\(sig.0)'", fix: sig.2,
+                           refs: ["https://github.com/EdOverflow/can-i-take-over-xyz"],
+                           path: [PathStep("Found via", h.source), PathStep("CNAME", h.cname), PathStep("Response", "unclaimed \(sig.1) resource")])
+                }
+                break
+            }
+        }
+    }
+
+    // MARK: APIs without login
+
+    func apiBases() -> [String] {
+        var bases = Set(ctx.all(.apiEndpoint).filter { $0.extra["websocket"] == nil }.map { $0.value })
+        for h in ctx.locked({ Array(ctx.hosts.values) }) where h.status != nil && (h.name.hasPrefix("api") || h.services.contains("AWS Lambda / API Gateway")) {
+            bases.insert("https://\(h.name)")
+        }
+        return bases.sorted()
+    }
+
+    func unauthenticatedAPIs() async {
+        let paths = ctx.locked { ctx.paths }
+        // Routes found in your code, plus a short list of common names attackers try against any API they find.
+        let common = ["/health", "/status", "/version", "/config", "/me", "/user", "/users", "/profile", "/profiles", "/account", "/accounts",
+                      "/admin", "/search", "/feed", "/posts", "/events", "/calendar", "/venues", "/artists", "/videos", "/tips", "/payments",
+                      "/orders", "/notifications", "/messages", "/uploads", "/files", "/settings", "/stats", "/reports", "/export", "/debug"]
+        let concrete = Array(Set(paths.keys.filter { !$0.contains("{") && !$0.contains(":") && !$0.contains("$") } + common)).sorted()
+        var requestsList: [(URL, String)] = []
+        for b in apiBases() {
+            requestsList.append((URL(string: b)!, b))
+            for p in concrete.prefix(90) {
+                if let u = URL(string: b + p) { requestsList.append((u, paths[p] ?? "")) }
+            }
+        }
+        // Same-origin API paths on your web hosts
+        for h in ctx.locked({ ctx.hosts.values.filter { $0.status == 200 }.map { $0.name } }).prefix(4) {
+            for p in concrete.filter({ $0.hasPrefix("/api") }).prefix(30) {
+                if let u = URL(string: "https://\(h)\(p)") { requestsList.append((u, paths[p] ?? "")) }
+            }
+        }
+        final class Results: @unchecked Sendable {
+            let lock = NSLock()
+            var open: [(String, String, Int, [String])] = []
+            var protected = 0
+            func add(_ x: (String, String, Int, [String])) { lock.lock(); open.append(x); lock.unlock() }
+            func protect() { lock.lock(); protected += 1; lock.unlock() }
+        }
+        let results = Results()
+        let forged = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJkYW5pZWxzZWN1cml0eSIsImNvZ25pdG86Z3JvdXBzIjpbImFkbWluIl0sImV4cCI6NDEwMjQ0NDgwMH0."
+        await forEachConcurrently(Array(requestsList.prefix(260)), limit: 4) { [self] (u, source) in
+            guard budget() else { return }
+            let res = await http.fetch(u, timeout: 10)
+            guard let st = res.status else { return }
+            if st == 401 || st == 403 {
+                results.protect()
+                let f = await http.fetch(u, headers: ["Authorization": "Bearer " + forged], timeout: 10)
+                if let s2 = f.status, s2 < 300, f.text != res.text {
+                    attack("attack.api.alg_none", "API accepts a forged, unsigned token: \(u.path.isEmpty ? u.host ?? "" : u.path)", .critical, u.absoluteString,
+                           ev: "No token → \(st); forged alg=none token claiming admin → \(s2)",
+                           fix: "Verify JWT signatures against the issuer's JWKS, pin RS256, and check iss/aud/exp/token_use (aws-jwt-verify / jose). Or use an API Gateway JWT/Cognito authorizer.",
+                           path: [PathStep("Found in", source), PathStep("No token", "HTTP \(st)"), PathStep("Forged token (alg=none)", "HTTP \(s2) - accepted")])
+                }
+                return
+            }
+            guard st == 200, let json = try? JSONSerialization.jsonObject(with: res.body) else { return }
+            let (keys, records) = Attacks.shape(json)
+            results.add((u.absoluteString, source, records, keys))
+        }
+        let pii: Set<String> = ["email", "phone", "phonenumber", "phone_number", "password", "passwordhash", "address", "dob", "birthdate",
+                                "lat", "lng", "latitude", "longitude", "token", "accesstoken", "refreshtoken", "ssn", "stripecustomerid", "devicetoken", "pushtoken"]
+        for (url, source, records, keys) in results.open {
+            let hits = keys.filter { pii.contains($0.lowercased().replacingOccurrences(of: "_", with: "")) || pii.contains($0.lowercased()) }
+            if !hits.isEmpty {
+                attack("attack.api.pii", "API returns personal data without login: \(URL(string: url)?.path ?? url)", .high, url,
+                       ev: "\(records) record(s); sensitive fields: \(hits.sorted().joined(separator: ", "))",
+                       fix: "Require auth on this route, or strip personal fields from the public response. If the route is meant to be public, mark it Accepted and keep its response minimal (OWASP API3).",
+                       path: [PathStep("Found in", source), PathStep("GET (no login)", "200 with \(records) record(s)"), PathStep("Contains", hits.sorted().joined(separator: ", "))])
+            } else if records >= 2 {
+                attack("attack.api.open", "API returns data without login: \(URL(string: url)?.path ?? url)", .low, url,
+                       ev: "\(records) records; fields: \(keys.sorted().prefix(10).joined(separator: ", "))",
+                       fix: "Fine if this data is meant to be public (mark it Accepted). Otherwise add an authorizer.",
+                       path: [PathStep("Found in", source), PathStep("GET (no login)", "200 with \(records) records")])
+            }
+        }
+        r.note("Recon: probed \(requestsList.prefix(260).count) API URLs: \(results.open.count) answer without login, \(results.protected) require auth")
+    }
+
+    /// Field names and record count of a JSON response (values are never kept).
+    static func shape(_ json: Any) -> ([String], Int) {
+        var keys = Set<String>()
+        var records = 0
+        func walk(_ o: Any, _ depth: Int) {
+            guard depth < 6 else { return }
+            if let a = o as? [Any] {
+                records = max(records, a.count)
+                for x in a.prefix(5) { walk(x, depth + 1) }
+            } else if let d = o as? J {
+                if records == 0 { records = 1 }
+                for (k, v) in d { keys.insert(k); walk(v, depth + 1) }
+            }
+        }
+        walk(json, 0)
+        return (Array(keys), records)
+    }
+
+    // MARK: WebSocket APIs
+
+    func websockets() async {
+        for f in ctx.all(.apiEndpoint).filter({ $0.extra["websocket"] != nil }).prefix(4) {
+            guard let url = URL(string: f.value) else { continue }
+            let (ok, err) = await Attacks.websocketConnects(url)
+            let base = [PathStep("Found in", f.source), PathStep("WebSocket API", f.value)]
+            if ok {
+                attack("attack.ws.noauth", "WebSocket API accepts connections without login", .medium, f.value,
+                       ev: "Connected and exchanged a ping with no token",
+                       fix: "Add a REQUEST authorizer to the $connect route that validates the user's JWT (passed as a query parameter or header), and check the caller on each route/message. Without it, anyone can connect and call every route the API exposes.",
+                       refs: ["https://docs.aws.amazon.com/apigateway/latest/developerguide/apigateway-websocket-api-lambda-auth.html"],
+                       path: base + [PathStep("Connect (no token)", "accepted")])
+            } else if err.contains("401") || err.contains("403") || err.lowercased().contains("bad response") {
+                attack("attack.ws.auth", "WebSocket API rejects connections without login", .pass, f.value, path: base)
+            }
+        }
+    }
+
+    /// Opens a WebSocket and sends one ping. Nothing else is sent.
+    static func websocketConnects(_ url: URL) async -> (Bool, String) {
+        final class Once: @unchecked Sendable {
+            let lock = NSLock(); var done = false
+            func first() -> Bool { lock.lock(); defer { lock.unlock() }; if done { return false }; done = true; return true }
+        }
+        let once = Once()
+        let task = URLSession.shared.webSocketTask(with: url)
+        task.resume()
+        return await withCheckedContinuation { cont in
+            task.sendPing { err in
+                guard once.first() else { return }
+                task.cancel(with: .normalClosure, reason: nil)
+                cont.resume(returning: (err == nil, err.map { "\($0)" } ?? ""))
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 10) {
+                guard once.first() else { return }
+                task.cancel(with: .goingAway, reason: nil)
+                cont.resume(returning: (false, "timeout"))
+            }
+        }
+    }
+
+    // MARK: AppSync
+
+    func appsync() async {
+        var pairs: [(String, String, String)] = []
+        for k in ctx.all(.appsyncKey) { if let e = k.extra["endpoint"] { pairs.append((e, k.value, k.source)) } }
+        for g in ctx.all(.graphql) { if let k = g.extra["apiKey"] { pairs.append((g.value, k, g.source)) } }
+        var seen = Set<String>()
+        for (endpoint, key, source) in pairs where seen.insert(endpoint + key).inserted {
+            let base = [PathStep("Found in", source), PathStep("Endpoint + public API key", endpoint)]
+            guard let schema = await gql(endpoint, key, "{ __schema { queryType { fields { name } } } }"),
+                  let fields = (((schema["__schema"] as? J)?["queryType"] as? J)?["fields"] as? [J])?.map({ $0.s("name") }) else { continue }
+            attack("attack.appsync.schema", "Public AppSync API key reveals the full GraphQL schema", .medium, endpoint,
+                   ev: "\(fields.count) queries, e.g. \(fields.prefix(8).joined(separator: ", "))",
+                   fix: "Disable introspection, and only expose truly public data through the API_KEY auth mode (per-field @aws_api_key).",
+                   path: base + [PathStep("Introspection", "\(fields.count) queries listed")])
+            for q in fields.filter({ $0.hasPrefix("list") || $0.hasPrefix("search") }).prefix(8) {
+                if let d = await gql(endpoint, key, "query { \(q)(limit: 1) { items { __typename } } }"),
+                   let items = (d[q] as? J)?["items"] as? [Any], !items.isEmpty {
+                    attack("attack.appsync.read", "Public API key can read \(q) records", .high, endpoint,
+                           fix: "Change \(q)'s auth to Cognito user pools (owner-based rules) unless these records are meant to be public.",
+                           path: base + [PathStep("Query \(q)", "returned records with only the public key")])
+                }
+            }
+        }
+    }
+
+    func gql(_ endpoint: String, _ key: String, _ query: String) async -> J? {
+        guard budget(), let url = URL(string: endpoint) else { return nil }
+        var req = URLRequest(url: url, timeoutInterval: 12)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(key, forHTTPHeaderField: "x-api-key")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["query": query])
+        guard let (d, _) = try? await URLSession.shared.data(for: req), let j = (try? JSONSerialization.jsonObject(with: d)) as? J else { return nil }
+        return j["data"] as? J
+    }
+
+    // MARK: Firebase
+
+    func firebase() async {
+        for f in ctx.all(.firebase).prefix(3) {
+            let base = [PathStep("Found in", f.source), PathStep("Firebase project", f.value)]
+            let dbURL = f.extra["databaseURL"] ?? "https://\(f.value)-default-rtdb.firebaseio.com"
+            let db = await http.fetch(URL(string: dbURL + "/.json?shallow=true")!, timeout: 10)
+            if db.status == 200 {
+                let empty = db.text.trimmed == "null"
+                attack("attack.firebase.rtdb", empty ? "Firebase Realtime Database is readable by anyone (currently empty)" : "Firebase Realtime Database is readable by anyone",
+                       empty ? .medium : .critical, dbURL,
+                       ev: empty ? "" : "top-level keys: \((parseJSON(db.text) as? J)?.keys.sorted().prefix(10).joined(separator: ", ") ?? "?")",
+                       fix: "Lock the rules: `\".read\": \"auth != null\"` at minimum, with per-user rules (`$uid === auth.uid`).",
+                       path: base + [PathStep("GET /.json (no login)", "200")])
+            }
+            if let key = f.extra["apiKey"] {
+                for coll in ["users", "profiles", "accounts", "orders", "messages", "posts"] {
+                    guard budget() else { break }
+                    let u = URL(string: "https://firestore.googleapis.com/v1/projects/\(f.value)/databases/(default)/documents/\(coll)?pageSize=1&key=\(key)")!
+                    let res = await http.fetch(u, timeout: 10)
+                    if res.status == 200, res.text.contains("\"documents\"") {
+                        attack("attack.firebase.firestore", "Firestore collection '\(coll)' is readable by anyone", .critical, f.value,
+                               fix: "Fix Firestore security rules: require request.auth and restrict documents to their owner.",
+                               path: base + [PathStep("GET \(coll) (no login)", "documents returned")])
+                    }
+                }
+                var req = URLRequest(url: URL(string: "https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=\(key)")!, timeoutInterval: 10)
+                req.httpMethod = "POST"
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = Data(#"{"email":"not-an-email","password":"a","returnSecureToken":true}"#.utf8)   // invalid on purpose: never creates a user
+                if let (d, _) = try? await URLSession.shared.data(for: req) {
+                    let t = String(decoding: d, as: UTF8.self)
+                    if t.contains("INVALID_EMAIL") || t.contains("WEAK_PASSWORD") {
+                        attack("attack.firebase.signup_open", "Anyone can create a Firebase account for \(f.value)", .info, f.value,
+                               fix: "Normal for consumer apps; it means rules that only check `auth != null` are effectively public.",
+                               path: base + [PathStep("signUp (no login)", "accepted by Firebase Auth")])
+                    }
+                }
+            }
+            if let bucket = f.extra["storageBucket"] {
+                let s = await http.fetch(URL(string: "https://firebasestorage.googleapis.com/v0/b/\(bucket)/o?maxResults=3")!, timeout: 10)
+                if s.status == 200, s.text.contains("\"items\"") {
+                    attack("attack.firebase.storage", "Firebase Storage bucket can be listed by anyone", .high, bucket,
+                           fix: "Require auth in Storage rules and scope paths to the user's uid.",
+                           path: base + [PathStep("List files (no login)", "200")])
+                }
+            }
+        }
+    }
+
+    // MARK: Supabase
+
+    func supabase() async {
+        for f in ctx.all(.supabase).prefix(3) {
+            guard let anon = f.extra["anonKey"] else { continue }
+            let base = [PathStep("Found in", f.source), PathStep("Supabase project + public anon key", f.value)]
+            let h = ["apikey": anon, "Authorization": "Bearer \(anon)"]
+            let spec = await http.fetch(URL(string: "\(f.value)/rest/v1/")!, headers: h, timeout: 10)
+            let tables = ((parseJSON(spec.text) as? J)?.d("definitions").keys).map { Array($0) } ?? []
+            for t in tables.sorted().prefix(12) {
+                guard budget() else { break }
+                let res = await http.fetch(URL(string: "\(f.value)/rest/v1/\(t)?select=*&limit=1")!, headers: h, timeout: 10)
+                if res.status == 200, let arr = parseJSON(res.text) as? [J], let row = arr.first {
+                    attack("attack.supabase.table", "Table '\(t)' is readable with the public anon key", .critical, f.value,
+                           ev: "fields: \(row.keys.sorted().prefix(10).joined(separator: ", "))",
+                           fix: "Enable Row Level Security on '\(t)' and add policies scoped to auth.uid(). Never rely on the anon key being secret.",
+                           refs: ["https://supabase.com/docs/guides/database/postgres/row-level-security"],
+                           path: base + [PathStep("GET /rest/v1/\(t)", "rows returned")])
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Two test accounts: cross-user access and privilege escalation
+
+struct TestAccounts {
+    let a: Attacks
+    init(attacks: Attacks) { a = attacks }
+
+    struct Session { var id = ""; var access = ""; var idToken = ""; var ids = Set<String>(); var label: String }
+
+    func login(_ acct: ScanSecrets.Account, label: String) async -> Session? {
+        var s = Session(label: label)
+        if !acct.token.isEmpty {
+            s.access = acct.token; s.idToken = acct.token
+        } else if acct.isSet {
+            for (pool, client, _) in a.poolClientPairs() {
+                let (j, err) = await a.outsider(["cognito-idp", "initiate-auth", "--client-id", client, "--auth-flow", "USER_PASSWORD_AUTH",
+                                                 "--auth-parameters", "USERNAME=\(acct.username),PASSWORD=\(acct.password)"], region: Attacks.region(of: pool))
+                if let res = j?.d("AuthenticationResult"), let at = res.str("AccessToken") {
+                    s.access = at; s.idToken = res.s("IdToken"); break
+                }
+                a.r.note("Recon: test \(label) login via \(client): \(err.prefix(140))")
+            }
+        }
+        guard !s.access.isEmpty else { return nil }
+        let p = JWT.payload(s.idToken.isEmpty ? s.access : s.idToken) ?? [:]
+        s.id = p.s("sub")
+        for k in ["sub", "username", "cognito:username", "email", "preferred_username"] { if let v = p.str(k), !v.isEmpty { s.ids.insert(v) } }
+        return s
+    }
+
+    func run() async {
+        guard a.secrets.userA.isSet && a.secrets.userB.isSet else {
+            a.r.add(Finding("attack.testaccounts.unset", "Cross-user tests skipped: add two test accounts in project settings", .info, .exposure,
+                            fix: "Create two ordinary test users in your app (with a little data each) and enter them under Test accounts. DanielSecurity then checks whether one user can read or change the other's data."))
+            return
+        }
+        guard var A = await login(a.secrets.userA, label: "A"), var B = await login(a.secrets.userB, label: "B") else {
+            a.r.add(Finding("attack.testaccounts.login", "Couldn't sign in the test accounts", .info, .exposure,
+                            fix: "If your app client only allows SRP sign-in, paste each test user's ID or access token instead of a password (tokens expire after ~1 hour)."))
+            return
+        }
+        // 1. Logged-in user -> AWS credentials (authenticated identity-pool role)
+        for f in a.ctx.all(.identityPool).prefix(2) {
+            guard let pool = a.ctx.all(.userPool).first?.value, !A.idToken.isEmpty else { break }
+            let region = Attacks.region(of: f.value)
+            let login = "cognito-idp.\(Attacks.region(of: pool)).amazonaws.com/\(pool)=\(A.idToken)"
+            guard let id = await a.outsider(["cognito-identity", "get-id", "--identity-pool-id", f.value, "--logins", login], region: region).0?.str("IdentityId"),
+                  let c = await a.outsider(["cognito-identity", "get-credentials-for-identity", "--identity-id", id, "--logins", login], region: region).0?.d("Credentials"),
+                  let key = c.str("AccessKeyId") else { continue }
+            let open = a.signupOpen[pool] == true
+            await a.reportCredentials(AWSCreds(key: key, secret: c.s("SecretKey"), session: c.s("SessionToken")), region: region,
+                                      who: open ? "any user who signs up" : "any logged-in user",
+                                      path: [PathStep("Found in", f.source)] + (open ? [PathStep("SignUp", "open to anyone")] : [])
+                                        + [PathStep("Log in as test user A", "ID token"), PathStep("GetCredentialsForIdentity", "temporary AWS keys")],
+                                      resource: f.value, idPrefix: "attack.identity.authenticated")
+        }
+        // 2. Writable privilege attributes (no-op: write back the current value)
+        if let pool = a.ctx.all(.userPool).first?.value, let user = await a.outsider(["cognito-idp", "get-user", "--access-token", A.access], region: Attacks.region(of: pool)).0 {
+            for attr in user.a("UserAttributes") where attr.s("Name").range(of: #"(?i)role|admin|group|tier|plan|premium|pro|staff|verified|credit|balance|level|perm"#, options: .regularExpression) != nil
+                && attr.s("Name").hasPrefix("custom:") {
+                let (ok, err) = await a.outsider(["cognito-idp", "update-user-attributes", "--access-token", A.access,
+                                                  "--user-attributes", "Name=\(attr.s("Name")),Value=\(attr.s("Value"))"], region: Attacks.region(of: pool))
+                if ok != nil {
+                    a.attack("attack.cognito.writable_attr", "Users can change their own \(attr.s("Name"))", .critical, pool,
+                             ev: "UpdateUserAttributes accepted a write to \(attr.s("Name")) using only the user's own token (the same value was written back)",
+                             fix: "Remove write permission for \(attr.s("Name")) from the app client's writable attributes, and never trust user-writable attributes for authorization.",
+                             path: [PathStep("Log in as test user A", "access token"), PathStep("UpdateUserAttributes", "\(attr.s("Name")) is writable")])
+                } else if err.contains("NotAuthorized") {
+                    a.attack("attack.cognito.attr_protected", "\(attr.s("Name")) can't be changed by users", .pass, pool, path: [PathStep("UpdateUserAttributes", "rejected")])
+                }
+            }
+        }
+        // 3. Cross-user reads on your APIs
+        let bases = a.apiBases()
+        let paths = a.ctx.locked { Array(a.ctx.paths.keys) } + a.cfg.objectPaths
+        func get(_ u: URL, _ s: Session) async -> HTTPResult {
+            var res = await a.http.fetch(u, headers: ["Authorization": "Bearer \(s.idToken.isEmpty ? s.access : s.idToken)"], timeout: 10)
+            if res.status == 401 || res.status == 403, !s.idToken.isEmpty {
+                res = await a.http.fetch(u, headers: ["Authorization": "Bearer \(s.access)"], timeout: 10)
+            }
+            return res
+        }
+        func harvest(_ data: Data, into s: inout Session) {
+            guard let j = try? JSONSerialization.jsonObject(with: data) else { return }
+            func walk(_ o: Any, _ d: Int) {
+                guard d < 5, s.ids.count < 40 else { return }
+                if let dict = o as? J {
+                    for (k, v) in dict {
+                        if k.range(of: #"(?i)^(id|uuid|sub|userid|user_id|ownerid|owner|username|handle)$|Id$"#, options: .regularExpression) != nil,
+                           let sv = (v as? String) ?? (v as? NSNumber).map({ "\($0)" }), sv.count >= 3 { s.ids.insert(sv) }
+                        walk(v, d + 1)
+                    }
+                } else if let arr = o as? [Any] { for x in arr.prefix(5) { walk(x, d + 1) } }
+            }
+            walk(j, 0)
+        }
+        var concrete: [URL] = []
+        for b in bases { for p in paths where !p.contains("{") && !p.contains("$") && !p.contains(":") { if let u = URL(string: b + p) { concrete.append(u) } } }
+        for u in concrete.prefix(60) {
+            let ra = await get(u, A), rb = await get(u, B)
+            if ra.status == 200 { harvest(ra.body, into: &A) }
+            if rb.status == 200 { harvest(rb.body, into: &B) }
+            if u.path.lowercased().contains("admin"), ra.status == 200 {
+                a.attack("attack.api.admin", "Ordinary user can use admin endpoint \(u.path)", .critical, u.absoluteString,
+                         fix: "Check the caller's role/group server-side (e.g. cognito:groups contains 'admin') on every admin route.",
+                         path: [PathStep("Log in as test user A", "ordinary account"), PathStep("GET \(u.path)", "200")])
+            }
+        }
+        let bOnly = Array(B.ids.subtracting(A.ids).prefix(6))
+        var tested = 0, leaks = 0
+        // Templates (/users/{id}) and concrete URLs that contain A's own identifiers
+        var candidates: [(String, String)] = []   // (url with B id, description)
+        for b in bases {
+            for p in paths {
+                if let range = p.range(of: #"\{[^}]+\}|:[A-Za-z_]+|\$\{[^}]+\}"#, options: .regularExpression) {
+                    for bid in bOnly { candidates.append((b + p.replacingCharacters(in: range, with: bid), p)) }
+                } else {
+                    for aid in A.ids where p.contains(aid) { for bid in bOnly { candidates.append((b + p.replacingOccurrences(of: aid, with: bid), p)) } }
+                }
+            }
+        }
+        for (urlString, template) in candidates.prefix(80) {
+            guard let u = URL(string: urlString) else { continue }
+            tested += 1
+            let asA = await get(u, A)
+            guard asA.status == 200 else { continue }
+            let text = asA.text
+            let asB = await get(u, B)
+            let leaked = bOnly.contains { text.contains($0) }
+            if leaked || (asB.status == 200 && asB.body == asA.body && !asA.body.isEmpty) {
+                leaks += 1
+                a.attack("attack.api.bola", "User A can read user B's data at \(template)", .critical, urlString,
+                         ev: "Request for B's object with A's token returned 200 with B's data (\(Attacks.shape((try? JSONSerialization.jsonObject(with: asA.body)) ?? [:]).0.sorted().prefix(8).joined(separator: ", ")))",
+                         fix: "Check ownership on every object access: load the object, compare its owner to the caller's `sub` from the verified token, return 404 if they differ. Don't trust IDs from the URL or body (OWASP API1 - BOLA).",
+                         refs: ["https://owasp.org/API-Security/editions/2023/en/0xa1-broken-object-level-authorization/"],
+                         path: [PathStep("Log in as test user A", "ordinary account"), PathStep("Learn B's id", "from B's own responses"),
+                                PathStep("GET \(template) with B's id", "200 - B's data returned to A")])
+            }
+        }
+        if tested > 0 && leaks == 0 {
+            a.attack("attack.api.bola_ok", "No cross-user data access found (\(tested) attempts)", .pass, bases.first ?? "", path: [PathStep("Tested", "\(tested) requests for B's objects using A's token")])
+        } else if tested == 0 {
+            a.r.add(Finding("attack.api.bola_untested", "Cross-user tests had no object URLs to try", .info, .exposure,
+                            fix: "Add your object routes under Test accounts → Object paths, e.g. /users/{id}, /posts/{postId}, /tips/{id}."))
+        }
+    }
+}

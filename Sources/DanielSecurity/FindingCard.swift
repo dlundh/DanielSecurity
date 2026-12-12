@@ -41,6 +41,7 @@ struct FindingCard: View {
                 }
             }
             Spacer(minLength: 10)
+            if let p = f.path, p.count > 1, f.category == .attack { tag("\(p.count)-step path", f.severity == .pass ? .secondary : f.severity.color) }
             if f.scope == .account { tag("Shared account", .purple) }
             if f.scope == .other { tag("Other project", .gray) }
             if let d = f.decision { tag(d.kindLabel, .secondary) }
@@ -65,6 +66,7 @@ struct FindingCard: View {
 
     var details: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if let path = f.path, !path.isEmpty { PathView(steps: path) }
             Grid(alignment: .topLeading, horizontalSpacing: 16, verticalSpacing: 10) {
                 if !f.resource.isEmpty {
                     GridRow {
@@ -173,5 +175,31 @@ struct FindingCard: View {
         model.decide(f, in: projectID, kind: kind, reason: r)
         deciding = nil
         reason = ""
+    }
+}
+
+
+/// Attack path as a chain of steps.
+struct PathView: View {
+    let steps: [PathStep]
+
+    var body: some View {
+        FlowChips {
+            ForEach(Array(steps.enumerated()), id: \.offset) { i, st in
+                HStack(spacing: 6) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(st.label.uppercased()).font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary).tracking(0.5)
+                        Text(st.detail).font(.callout).lineLimit(2).textSelection(.enabled)
+                    }
+                    .padding(.horizontal, 9).padding(.vertical, 6)
+                    .frame(maxWidth: 300, alignment: .leading)
+                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                    if i < steps.count - 1 {
+                        Image(systemName: "arrow.right").font(.caption.weight(.bold)).foregroundStyle(.tertiary)
+                    }
+                }
+            }
+        }
+        .padding(.top, 4)
     }
 }

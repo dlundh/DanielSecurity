@@ -136,8 +136,13 @@ final class MobileScanner: @unchecked Sendable {
         }
         if has("get-task-allow"), let r = data.range(of: Data("get-task-allow".utf8)),
            String(decoding: data[r.upperBound..<min(data.endIndex, r.upperBound + 80)], as: UTF8.self).contains("<true/>") {
-            add("ios.debuggable", "Embedded entitlements contain get-task-allow = true (debuggable)", .high, name,
-                fix: "Release builds must be signed with a distribution profile.")
+            if path.hasSuffix(".xcarchive") || path.contains(".xcarchive/") {
+                add("ios.debuggable.archive", "Archive is development-signed (normal - Xcode re-signs on export)", .info, name,
+                    fix: "Expected for .xcarchive files. Check the exported App Store build instead if you want to confirm get-task-allow is false.")
+            } else {
+                add("ios.debuggable", "Embedded entitlements contain get-task-allow = true (debuggable)", .high, name,
+                    fix: "Release builds must be signed with a distribution profile.")
+            }
         }
         scanSecrets(data, "binary:\(name)")
         let text = String(decoding: data, as: UTF8.self)

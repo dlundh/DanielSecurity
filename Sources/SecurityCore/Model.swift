@@ -39,6 +39,8 @@ public enum Scope: String, Codable, Sendable {
 }
 
 public enum FindingCategory: String, Codable, CaseIterable, Sendable {
+    case attack = "Attack path"     // something an outsider can actually do, verified
+    case exposure = "Exposure"      // discovered from outside: hosts, leaked IDs/keys, open services
     case aws = "AWS"
     case endpoints = "Endpoints"
     case dns = "DNS"
@@ -71,12 +73,15 @@ public struct Finding: Codable, Identifiable, Hashable, Sendable {
     public var refs: [String]
     public var scope: Scope = .project
     public var decision: Decision?
+    /// How an outsider gets here, step by step (attack findings only).
+    public var path: [PathStep]?
 
     public var id: String { "\(checkID)|\(resource)|\(title)" }
     public var isOpen: Bool { decision == nil && scope != .other }
 
     public init(_ checkID: String, _ title: String, _ severity: Severity, _ category: FindingCategory,
-                resource: String = "", evidence: String = "", fix: String = "", refs: [String] = []) {
+                resource: String = "", evidence: String = "", fix: String = "", refs: [String] = [], path: [PathStep]? = nil) {
+        self.path = path
         self.checkID = checkID
         self.title = title
         self.severity = severity
@@ -86,6 +91,43 @@ public struct Finding: Codable, Identifiable, Hashable, Sendable {
         self.remediation = fix
         self.refs = refs
     }
+}
+
+/// One step of an attack path, e.g. ("Found in", "main.js on www.example.com").
+public struct PathStep: Codable, Hashable, Sendable {
+    public var label: String
+    public var detail: String
+    public init(_ label: String, _ detail: String) { self.label = label; self.detail = detail }
+}
+
+// MARK: - Attack surface (what an outsider can see)
+
+public struct Surface: Codable, Sendable {
+    public struct Host: Codable, Hashable, Sendable, Identifiable {
+        public var name: String
+        public var addresses: [String] = []
+        public var cname: String = ""
+        public var provider: String = ""          // AWS, Cloudflare, Vercel, …
+        public var services: [String] = []        // CloudFront, Next.js, WordPress, …
+        public var status: Int?
+        public var title: String = ""
+        public var source: String = ""            // seed, certificate logs, JavaScript, app build
+        public var id: String { name }
+        public init(name: String, source: String) { self.name = name; self.source = source }
+    }
+
+    public struct Artifact: Codable, Hashable, Sendable, Identifiable {
+        public var kind: String                   // e.g. "Cognito user pool", "S3 bucket", "API endpoint", "Secret"
+        public var value: String                  // secrets are stored masked
+        public var source: String                 // where an outsider finds it
+        public var id: String { kind + "|" + value }
+        public init(kind: String, value: String, source: String) { self.kind = kind; self.value = value; self.source = source }
+    }
+
+    public var hosts: [Host] = []
+    public var artifacts: [Artifact] = []
+    public var stack: [String] = []              // one-line summary of detected technology
+    public init() {}
 }
 
 // MARK: - Report
@@ -99,6 +141,7 @@ public struct ScanReport: Codable, Identifiable, Sendable {
     public var findings: [Finding]
     public var log: [String]
     public var cancelled = false
+    public var surface: Surface?
 
     public var score: Int { Scoring.score(findings) }
 

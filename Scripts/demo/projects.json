@@ -4,7 +4,7 @@
   "name": "WeatherNow",
   "kind": "iOS app",
   "aws": {
-   "enabled": true,
+   "enabled": false,
    "profile": "",
    "regions": [
     "us-east-1"
@@ -42,6 +42,14 @@
    "prowler": false,
    "nuclei": false,
    "trivy": false
+  },
+  "recon": {
+   "enabled": true,
+   "domains": [
+    "weathernow.example"
+   ],
+   "level": "Safe verification + test accounts",
+   "authorized": true
   }
  },
  {
@@ -79,6 +87,12 @@
    "prowler": false,
    "nuclei": false,
    "trivy": false
+  },
+  "recon": {
+   "enabled": true,
+   "domains": [],
+   "level": "Safe verification",
+   "authorized": true
   }
  },
  {
@@ -86,7 +100,7 @@
   "name": "Billing API",
   "kind": "API / backend",
   "aws": {
-   "enabled": true,
+   "enabled": false,
    "profile": "",
    "regions": [
     "us-east-1"
@@ -116,6 +130,12 @@
    "prowler": false,
    "nuclei": false,
    "trivy": false
+  },
+  "recon": {
+   "enabled": true,
+   "domains": [],
+   "level": "Safe verification",
+   "authorized": true
   }
  }
 ]

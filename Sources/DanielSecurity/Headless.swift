@@ -31,7 +31,11 @@ enum Headless {
             FileHandle.standardError.write(Data("Project not found. Use --list.\n".utf8))
             exit(2)
         }
-        let bearer = ProcessInfo.processInfo.environment["DANIELSECURITY_BEARER"] ?? Keychain.load(p.id) ?? ""
+        let env = ProcessInfo.processInfo.environment
+        var secrets = Keychain.scanSecrets(for: p)
+        if let b = env["DANIELSECURITY_BEARER"] { secrets.bearer = b }
+        if let t = env["DANIELSECURITY_TOKEN_A"] { secrets.userA.token = t }
+        if let t = env["DANIELSECURITY_TOKEN_B"] { secrets.userB.token = t }
         let reporter = ScanEngine.makeReporter(for: p, appRules: store.loadDecisions(p.id))
         final class Last: @unchecked Sendable { var stage = "" }
         let last = Last()
@@ -39,10 +43,11 @@ enum Headless {
             let s = reporter.currentStage
             if s != last.stage { last.stage = s; print(String(format: "[%5.1f%%] %@", reporter.progress * 100, s)) }
         }
+        let scanSecrets = secrets
         let sema = DispatchSemaphore(value: 0)
         var report: ScanReport!
         Task.detached {
-            report = await ScanEngine.run(p, reporter: reporter, bearer: bearer)
+            report = await ScanEngine.run(p, reporter: reporter, secrets: scanSecrets)
             sema.signal()
         }
         sema.wait()

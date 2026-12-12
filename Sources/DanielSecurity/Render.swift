@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import SecurityCore
 
-/// `DanielSecurity --render <out.png> [project name] [--light] [--editor]`
+/// `DanielSecurity --render <out.png> [project name] [--light] [--editor] [--surface]`
 /// Draws the real window offscreen (used for README screenshots and visual checks).
 enum Render {
     @MainActor
@@ -17,6 +17,7 @@ enum Render {
 
         let model = AppModel()
         if let n = projectName, let p = model.projects.first(where: { $0.name == n }) { model.selection = p.id }
+        if args.contains("--surface") { model.dashboardTab = .surface }
         let size = NSSize(width: 1440, height: 900)
         let root: AnyView = args.contains("--editor") && model.selected != nil
             ? AnyView(ProjectEditor(project: model.selected!, isNew: false).environmentObject(model))

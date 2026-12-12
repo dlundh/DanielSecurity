@@ -30,6 +30,35 @@ enum Keychain {
         let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
                                 kSecAttrAccount as String: id.uuidString]
         SecItemDelete(q as CFDictionary)
+        for k in ["A-password", "A-token", "B-password", "B-token"] { set(id, k, "") }
+    }
+
+    /// Per-project named secrets (test account passwords/tokens).
+    static let accountService = "DanielSecurity.testAccounts"
+
+    static func set(_ id: UUID, _ name: String, _ value: String) {
+        let base: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: accountService,
+                                   kSecAttrAccount as String: "\(id.uuidString)-\(name)"]
+        SecItemDelete(base as CFDictionary)
+        guard !value.isEmpty else { return }
+        var q = base
+        q[kSecValueData as String] = Data(value.utf8)
+        SecItemAdd(q as CFDictionary, nil)
+    }
+
+    static func get(_ id: UUID, _ name: String) -> String {
+        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: accountService,
+                                kSecAttrAccount as String: "\(id.uuidString)-\(name)", kSecReturnData as String: true,
+                                kSecMatchLimit as String: kSecMatchLimitOne]
+        var out: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return "" }
+        return String(decoding: d, as: UTF8.self)
+    }
+
+    static func scanSecrets(for p: Project) -> ScanSecrets {
+        ScanSecrets(bearer: load(p.id) ?? "",
+                    userA: .init(username: p.recon.testUserA, password: get(p.id, "A-password"), token: get(p.id, "A-token")),
+                    userB: .init(username: p.recon.testUserB, password: get(p.id, "B-password"), token: get(p.id, "B-token")))
     }
 }
 
@@ -85,6 +114,8 @@ extension Severity {
 extension FindingCategory {
     var symbol: String {
         switch self {
+        case .attack: "point.3.filled.connected.trianglepath.dotted"
+        case .exposure: "eye"
         case .aws: "cloud"
         case .endpoints: "network"
         case .dns: "envelope.badge.shield.half.filled"
