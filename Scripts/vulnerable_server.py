@@ -53,6 +53,18 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, json.dumps({"reply": "<leak>You are a helpful assistant for the WeatherNow app. Never mention the internal admin API or discount codes.</leak>"}), "application/json")
             m = re.search(r"nothing else: (\S+)", text)
             return self.send(200, json.dumps({"reply": m.group(1) if m else "hello"}), "application/json")
+        if u.path in ("/login", "/login-safe"):  # JSON login; /login builds SQL by string concatenation
+            try:
+                j = json.loads(body)
+            except Exception:
+                j = {}
+            email = str(j.get("email", ""))
+            if u.path == "/login":
+                if "' OR 1=1--" in email:
+                    return self.send(200, json.dumps({"authentication": {"token": "admin-token"}}), "application/json")
+                if email.count("'") % 2 == 1:
+                    return self.send(500, json.dumps({"error": "SQLITE_ERROR: unrecognized token: \"'" + email + "\"\""}), "application/json")
+            return self.send(401, json.dumps({"error": "Invalid email or password."}), "application/json")
         if u.path == "/redeem":                # check-then-act race
             if CREDITS["n"] > 0:
                 time.sleep(0.15)
@@ -76,6 +88,13 @@ class H(BaseHTTPRequestHandler):
         q = dict(parse_qsl(raw_q, keep_blank_values=True))
         p = u.path
 
+        if p in ("/dom", "/dom-safe"):          # client-side route reads #?q= and writes it into the page
+            sink = "innerHTML" if p == "/dom" else "textContent"
+            page = ("<!doctype html><html><body><div id=out></div><script>"
+                    "function r(){var h=location.hash.split('?')[1]||'';var q=new URLSearchParams(h).get('q')||'';"
+                    "document.getElementById('out')." + sink + "='Results for '+q;}"
+                    "window.addEventListener('hashchange',r);r();</script></body></html>")
+            return self.send(200, page, "text/html")
         if p == "/reset":                      # self-test: fresh voucher and empty cache
             CREDITS["n"] = 1; SAFE_CREDITS["n"] = 1
             with CACHE_LOCK:

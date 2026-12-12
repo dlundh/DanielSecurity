@@ -81,9 +81,9 @@ final class Attacks: @unchecked Sendable {
     func run(from p0: Double, to p1: Double) async {
         let span = p1 - p0
         let steps: [(String, () async -> Void)] = [
-            ("leaked keys", validateSecrets), ("Cognito user pools", cognitoUserPools), ("Cognito identity pools", identityPools),
+            ("browser crawl", browserCrawl), ("API specs", loadOpenAPI), ("leaked keys", validateSecrets), ("Cognito user pools", cognitoUserPools), ("Cognito identity pools", identityPools),
             ("S3 buckets", buckets), ("takeovers", takeovers), ("APIs without login", unauthenticatedAPIs),
-            ("injection (detection-only)", injection), ("access-control bypasses", accessBypasses), ("Next.js middleware bypass", nextMiddlewareBypass), ("sign-in flows", signInFlows),
+            ("injection (detection-only)", injection), ("request bodies", requestBodies), ("access-control bypasses", accessBypasses), ("Next.js middleware bypass", nextMiddlewareBypass), ("sign-in flows", signInFlows),
             ("admin & login panels", loginPanels), ("AI endpoints", aiEndpoints), ("cache poisoning", unkeyedHeaders), ("request smuggling", smuggling), ("WebSockets", websockets), ("AppSync", appsync),
             ("Firebase", firebase), ("Supabase", supabase),
         ]

@@ -56,10 +56,11 @@ final class HTTPClient: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         completionHandler(.performDefaultHandling, nil)
     }
 
-    func fetch(_ url: URL, method: String = "GET", headers: [String: String] = [:], timeout: TimeInterval = 12) async -> HTTPResult {
+    func fetch(_ url: URL, method: String = "GET", headers: [String: String] = [:], body: Data? = nil, timeout: TimeInterval = 12) async -> HTTPResult {
         if let s = stealth { await s.pace() }
         var req = URLRequest(url: url, timeoutInterval: timeout)
         req.httpMethod = method
+        req.httpBody = body
         var ua = HTTPClient.ua
         if let given = headers["User-Agent"] { ua = given }
         else if let s = stealth { ua = s.ua(); req.setValue(ua, forHTTPHeaderField: "User-Agent") }

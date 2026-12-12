@@ -127,7 +127,28 @@ A read-only probe tests the Next.js middleware authorization bypass (`x-middlewa
 
 ```bash
 python3 Scripts/vulnerable_server.py 48765 &
-$APP --selftest http://127.0.0.1:48765      # 37 checks: each detector must fire on its vulnerable case and stay quiet on its safe twin
+$APP --selftest http://127.0.0.1:48765      # 38 checks: each detector must fire on its vulnerable case and stay quiet on its safe twin
+```
+
+**Benchmark.** DanielSecurity is measured against OWASP Juice Shop, a deliberately vulnerable shop with published flaws, using `Scripts/benchmark/juiceshop.py`. The ground truth is 22 flaws a scanner with two user accounts could find in principle. Current result: **15/22 (68%)**.
+
+| Area | Found |
+|---|---|
+| Exposed files and directories | 5/5 |
+| Access control: BOLA, function-level, admin config without login | 3/3 |
+| Forged tokens: alg=none, RS256→HS256 with the exposed public key | 2/2 |
+| GET-parameter injection: SQL in search, open redirect with allow-list bypass | 2/2 |
+| Errors and headers | 2/2 |
+| Mass assignment at sign-up (staging) | 1/3 POST-body flaws |
+| XSS that only happens in the browser | 0/2 |
+| Rate limiting (an opt-in probe), outdated components in downloadable files, chatbot | 0/3 |
+
+The misses map to planned work: testing request bodies from API schemas, and a headless-browser crawler.
+
+```bash
+docker run -d --name ds-juice -p 127.0.0.1:3000:3000 bkimminich/juice-shop
+python3 Scripts/benchmark/juiceshop.py setup /tmp/ds-bench && source /tmp/ds-bench/tokens.env
+DANIELSECURITY_HOME=/tmp/ds-bench $APP --scan JuiceShop && python3 Scripts/benchmark/juiceshop.py score /tmp/ds-bench
 ```
 
 **What it can't replace.** A good human pen test still finds business-logic flaws, such as abusing tips, refunds or race conditions in ways nobody designed for, plus creative multi-step chains. It also gives you an independent report you can hand to customers or auditors. DanielSecurity covers the systematic part every week, so a pen tester finds far less when you do need one.

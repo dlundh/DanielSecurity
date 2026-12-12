@@ -3,3 +3,4 @@ build/
 .swiftpm/
 Resources/AppIcon.icns
 .DS_Store
+__pycache__/

@@ -117,6 +117,12 @@ struct ProjectEditor: View {
                     Picker("Environment", selection: $project.recon.environment) {
                         ForEach(Project.Recon.Environment.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                     }
+                    Toggle(isOn: $project.recon.crawl) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Browse the site in a hidden browser")
+                            Text("Finds the requests your web app really makes (and their bodies) and tests DOM-based XSS. Never clicks buttons or submits forms other than search.").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
                     Toggle(isOn: $project.recon.aiTests) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Test AI / chat endpoints")

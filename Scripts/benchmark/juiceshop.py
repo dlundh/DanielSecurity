@@ -17,14 +17,14 @@ BASE = "http://127.0.0.1:3000"
 # (flaw, how it's reachable, check-ID prefixes that count as found, text the finding's resource/title must contain)
 GROUND_TRUTH = [
     ("SQL injection in product search (GET /rest/products/search?q=)", "GET parameter", ["attack.inject.sqli"], "/rest/products/search"),
-    ("SQL injection in login (POST /rest/user/login)", "POST body", ["attack.inject.sqli"], "/rest/user/login"),
+    ("SQL injection in login (POST /rest/user/login)", "POST body", ["attack.inject.sqli", "attack.inject.body_sqli", "attack.inject.login_bypass"], "/rest/user/login"),
     ("Unsigned (alg=none) JWT accepted", "token", ["attack.api.alg_none", "attack.auth.jwt_forgery", "web.auth.alg_none"], ""),
     ("JWT forged with the exposed public key (RS256->HS256)", "token", ["attack.auth.jwt_forgery"], ""),
     ("Ordinary user can list all users (GET /api/Users)", "access control", ["attack.authz.bfla", "attack.api.admin"], "/api/Users"),
     ("View another user's basket (GET /rest/basket/{id})", "access control", ["attack.api.bola"], "/rest/basket"),
     ("Open redirect with allow-list bypass (/redirect?to=)", "GET parameter", ["attack.inject.redirect"], "/redirect"),
-    ("DOM XSS in search (#/search?q=)", "browser", ["attack.inject.xss"], "search"),
-    ("Reflected XSS in order tracking (#/track-result?id=)", "browser", ["attack.inject.xss"], "track"),
+    ("DOM XSS in search (#/search?q=)", "browser", ["attack.inject.xss", "attack.inject.dom_xss"], "search"),
+    ("Reflected XSS in order tracking (#/track-result?id=)", "browser", ["attack.inject.xss", "attack.inject.dom_xss"], "track"),
     ("Exposed confidential files in /ftp", "exposed path", ["web.exposed.ftp", "web.exposed"], "ftp"),
     ("Exposed Prometheus metrics (/metrics)", "exposed path", ["web.exposed.metrics"], "metrics"),
     ("Exposed API documentation (/api-docs)", "exposed path", ["web.exposed.api-docs", "web.exposed.swagger"], "api-docs"),
@@ -34,7 +34,7 @@ GROUND_TRUTH = [
     ("No Content-Security-Policy", "headers", ["web.header.csp"], ""),
     ("Missing rate limiting on login / password reset", "rate limit", ["web.ratelimit"], ""),
     ("Register as admin via extra JSON field (mass assignment on POST /api/Users)", "POST body", ["attack.authz.mass_assignment"], "/api/Users"),
-    ("NoSQL injection in product reviews (PATCH body)", "POST body", ["attack.inject.nosql"], "reviews"),
+    ("NoSQL injection in product reviews (PATCH body)", "POST body", ["attack.inject.nosql", "attack.inject.body_nosql"], "reviews"),
     ("Admin section reachable by ordinary user (/rest/admin/*)", "access control", ["attack.authz.bfla", "attack.api.admin"], "/rest/admin"),
     ("Vulnerable / outdated components (package.json.bak, known CVEs)", "versions", ["recon.version.vuln", "recon.version.exploited", "deps."], ""),
     ("Chatbot gives away a coupon / prompt injection", "AI", ["attack.ai."], ""),
@@ -60,6 +60,7 @@ def setup(folder):
     with open(os.path.join(folder, "tokens.env"), "w") as f:
         f.write("export DANIELSECURITY_TOKEN_A=%s\n" % tokens["alice.bench"])
         f.write("export DANIELSECURITY_TOKEN_B=%s\n" % tokens["bob.bench"])
+        f.write("export DANIELSECURITY_USER_A=alice.bench@example.com\nexport DANIELSECURITY_PASS_A='Bench-pass-123!'\n")
     here = os.path.dirname(os.path.abspath(__file__))
     p = json.load(open(os.path.join(here, "..", "demo", "projects.json")))[0]
     p.update({"name": "JuiceShop", "kind": "Website"})

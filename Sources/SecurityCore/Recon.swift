@@ -22,6 +22,14 @@ struct Found: Hashable, Sendable {
     var display: String { isSecret ? Secrets.mask(value) : value }
 }
 
+struct CapturedRequest: Hashable, Sendable {
+    var method: String
+    var url: URL
+    var contentType: String
+    var body: String
+    var source: String            // "browser" or "OpenAPI spec …"
+}
+
 final class ReconContext: @unchecked Sendable {
     private let lock = NSLock()
     private(set) var hosts: [String: Surface.Host] = [:]
@@ -80,6 +88,17 @@ final class ReconContext: @unchecked Sendable {
         guard v.range(of: #"^\d+(\.\d+){0,3}"#, options: .regularExpression) != nil else { return }
         locked { versions["\(product)|\(host)"] = SoftwareVersion(product: product, version: v, host: host, source: source) }
     }
+    private(set) var requests: [CapturedRequest] = []     // real requests seen in the browser or described by API specs
+    private(set) var pageURLs: [String] = []               // URLs with query/hash parameters seen while crawling
+    private(set) var spaRoutes: Set<String> = []           // client-side routes ("search", "track-result")
+    func addRequest(_ q: CapturedRequest) {
+        locked {
+            let key = q.method + " " + q.url.path
+            if requests.count < 250 && !requests.contains(where: { $0.method + " " + $0.url.path == key }) { requests.append(q) }
+        }
+    }
+    func addPageURL(_ u: String) { locked { if pageURLs.count < 100 && !pageURLs.contains(u) { pageURLs.append(u) } } }
+    func addRoute(_ r: String) { locked { if spaRoutes.count < 120 { spaRoutes.insert(r) } } }
     private(set) var externals: [String] = []
     private(set) var examples: [String: [String]] = [:]     // parameter name -> example URL values the app itself uses
     func addExample(_ name: String, _ v: String) { locked { if (examples[name]?.count ?? 0) < 5, !(examples[name] ?? []).contains(v) { examples[name, default: []].append(v) } } }
@@ -246,6 +265,10 @@ enum Extract {
         // Other sites' URLs your code trusts (used to test redirect allow-list bypasses)
         each(#"https://([a-z0-9][a-z0-9.\-]+\.[a-z]{2,})(/[A-Za-z0-9_\-./]*)?"#, .caseInsensitive) { url, _ in
             if let h = URL(string: url)?.host, !ctx.owns(h), !h.contains("w3.org"), !h.contains("schema.org") { ctx.addExternal(url) }
+        }
+        // Client-side routes (Angular/Vue/React router configs): pages a crawler should visit and test
+        each(#"\bpath\s*:\s*["'`]/?([a-z][a-z0-9\-/]{1,40})(?:/:[a-z]\w*)?["'`]"#, group: 1) { r, _ in
+            if !r.contains("//"), !r.hasSuffix(".js"), !r.hasSuffix("/") { ctx.addRoute(r) }
         }
         // OAuth / Cognito hosted-UI sign-in domains
         each(#"\b([a-z0-9][a-z0-9\-]{1,62}\.auth\.\#(region)\.amazoncognito\.com)\b"#, group: 1) { v, _ in
@@ -446,6 +469,10 @@ final class Discovery: @unchecked Sendable {
             let custom = ctx.locked { ctx.origins[name] } != nil
             var res = await http.fetch(URL(string: ctx.origin(name) + "/")!, timeout: 10)
             if res.status == nil && !custom { res = await http.fetch(URL(string: "http://\(name)/")!, timeout: 8) }
+            // Versions go in outside updateHost: addVersion takes the same (non-recursive) lock
+            if res.status != nil {
+                for (product, version, source) in Versions.fromResponse(headers: res.headers, body: res.text) { ctx.addVersion(product, version, host: name, source: source) }
+            }
             ctx.updateHost(name) { h in
                 h.status = res.status
                 if res.status == nil { h.title = "(no web server)"; return }
@@ -457,7 +484,6 @@ final class Discovery: @unchecked Sendable {
                 let loginTitle = h.title.range(of: #"(?i)\b(log ?in|sign ?in|webmail|roundcube|horde|outlook web|plesk|cpanel|wp-login)\b"#, options: .regularExpression) != nil
                 h.login = pw || loginTitle || ["webmail", "login", "signin", "auth", "sso", "portal", "admin", "cpanel", "plesk"].contains(first)
                 for s in Fingerprint.services(headers: res.headers, body: res.text) where !h.services.contains(s) && s != h.provider { h.services.append(s) }
-                for (product, version, source) in Versions.fromResponse(headers: res.headers, body: res.text) { ctx.addVersion(product, version, host: name, source: source) }
                 if h.services.contains("Cloudflare proxy") { h.services.removeAll { $0 == "Cloudflare" } }
             }
         }

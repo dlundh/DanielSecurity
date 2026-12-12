@@ -46,6 +46,8 @@ enum Headless {
         if let b = env["DANIELSECURITY_BEARER"] { secrets.bearer = b }
         if let t = env["DANIELSECURITY_TOKEN_A"] { secrets.userA.token = t }
         if let t = env["DANIELSECURITY_TOKEN_B"] { secrets.userB.token = t }
+        if let u = env["DANIELSECURITY_USER_A"], let p = env["DANIELSECURITY_PASS_A"] { secrets.userA.username = u; secrets.userA.password = p }
+        if let u = env["DANIELSECURITY_USER_B"], let p = env["DANIELSECURITY_PASS_B"] { secrets.userB.username = u; secrets.userB.password = p }
         let reporter = ScanEngine.makeReporter(for: p, appRules: store.loadDecisions(p.id))
         final class Last: @unchecked Sendable { var stage = "" }
         let last = Last()
@@ -61,13 +63,9 @@ enum Headless {
         }
         let scanSecrets = secrets
         let theStealth = stealth
-        let sema = DispatchSemaphore(value: 0)
-        var report: ScanReport!
-        Task.detached {
-            report = await ScanEngine.run(p, reporter: reporter, secrets: scanSecrets, stealth: theStealth)
-            sema.signal()
-        }
-        sema.wait()
+        setvbuf(stdout, nil, _IOLBF, 0)   // progress lines appear live when output goes to a file
+        MainPump.prepare()
+        let report = MainPump.run { await ScanEngine.run(p, reporter: reporter, secrets: scanSecrets, stealth: theStealth) }
         store.saveReport(report)
         let c = report.counts()
         print("\n\(p.name): score \(report.score)/100  " + Severity.allCases.map { "\($0.rawValue)=\(c[$0] ?? 0)" }.joined(separator: "  "))

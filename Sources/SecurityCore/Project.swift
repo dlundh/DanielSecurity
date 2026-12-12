@@ -72,6 +72,7 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
         public var objectPaths: [String] = []        // e.g. /users/{id}, /posts/{postId} for cross-user tests
         public var injection = true                  // send detection-only injection probes (XSS, SQL, NoSQL, SSTI, traversal, redirect, SSRF)
         public var aiTests = false                   // send a few short messages to AI/chat endpoints (costs tokens, may be stored)
+        public var crawl = true                      // browse the site in a headless browser to see real requests and test DOM XSS
         public var racePaths: [String] = []          // staging: "POST /api/redeem {json}" - must succeed once; tried in parallel
         public var environment: Environment = .production
         public init() {}
@@ -80,7 +81,7 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
 
         enum CodingKeys: String, CodingKey {
             case enabled, domains, certificateLogs, javascript, codeSearch, appBuild, level, authorized, maxHosts, testUserA, testUserB, objectPaths
-            case injection, environment, aiTests, racePaths
+            case injection, environment, aiTests, racePaths, crawl
         }
 
         public init(from d: Decoder) throws {
@@ -91,7 +92,7 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
             level = v(.level, .safe); authorized = v(.authorized, false); maxHosts = v(.maxHosts, 30)
             testUserA = v(.testUserA, ""); testUserB = v(.testUserB, ""); objectPaths = v(.objectPaths, [])
             injection = v(.injection, true); environment = v(.environment, .production)
-            aiTests = v(.aiTests, false); racePaths = v(.racePaths, [])
+            aiTests = v(.aiTests, false); racePaths = v(.racePaths, []); crawl = v(.crawl, true)
         }
     }
 

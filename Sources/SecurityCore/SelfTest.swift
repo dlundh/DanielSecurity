@@ -255,6 +255,32 @@ public enum SelfTest {
         let ai = r2.findings.map { $0.checkID }
         out.append(Result(name: "AI: open chat endpoint detected", ok: ai.contains("attack.ai.open"), detail: ""))
         out.append(Result(name: "AI: system-prompt leak detected", ok: ai.contains("attack.ai.prompt_leak"), detail: ""))
+
+        // Request bodies (production rules: read-like POST only, detection payloads)
+        var prod = Project.Recon(); prod.authorized = true; prod.injection = true
+        let ctx3 = ReconContext(domains: ["127.0.0.1"])
+        for p in ["login", "login-safe"] {
+            ctx3.addRequest(CapturedRequest(method: "POST", url: base.appendingPathComponent(p), contentType: "application/json",
+                                            body: #"{"email":"alice@example.com","password":"x"}"#, source: "selftest"))
+        }
+        let r3 = Reporter(scoper: Scoper([]), decisions: DecisionSet(appRules: [], repoFolders: []))
+        await Attacks(reporter: r3, ctx: ctx3, config: prod, secrets: ScanSecrets()).requestBodies()
+        let bodies = r3.findings.filter { $0.checkID.hasPrefix("attack.inject.body") }
+        out.append(Result(name: "Bodies: SQL injection in a JSON login body is detected", ok: bodies.contains { $0.resource.hasSuffix("/login") },
+                          detail: bodies.map { $0.title }.joined(separator: "; ")))
+        out.append(Result(name: "Bodies: safe login has no false positive", ok: !bodies.contains { $0.resource.hasSuffix("/login-safe") }, detail: ""))
+        var stg3 = prod; stg3.environment = .staging
+        let r4 = Reporter(scoper: Scoper([]), decisions: DecisionSet(appRules: [], repoFolders: []))
+        await Attacks(reporter: r4, ctx: ctx3, config: stg3, secrets: ScanSecrets()).requestBodies()
+        out.append(Result(name: "Bodies: SQL login bypass found on staging", ok: r4.findings.contains { $0.checkID == "attack.inject.login_bypass" && $0.resource.hasSuffix("/login") }, detail: ""))
+        let blank = BodyTemplate(CapturedRequest(method: "POST", url: base, contentType: "", body: #"{"query":"{ me { id } }","variables":{"email":"a@b.c"}}"#, source: ""))
+        out.append(Result(name: "Bodies: GraphQL document is never mutated, only its variables", ok: blank?.fields == ["variables.email"], detail: blank?.fields.joined(separator: ",") ?? "nil"))
+
+        // DOM XSS in a real browser (WebKit)
+        let domHit = await Crawler.probeDOM(URL(string: base.absoluteString + "/dom#/search?q=x")!, param: "q")
+        let domSafe = await Crawler.probeDOM(URL(string: base.absoluteString + "/dom-safe#/search?q=x")!, param: "q")
+        out.append(Result(name: "DOM XSS: hash parameter written with innerHTML is detected", ok: domHit != nil, detail: domHit ?? "not triggered"))
+        out.append(Result(name: "DOM XSS: textContent sink has no false positive", ok: domSafe == nil, detail: domSafe ?? "clean"))
         return out
     }
 }
