@@ -1,6 +1,6 @@
 # DanielSecurity
 
-A security scanner for macOS (14+), written in SwiftUI, that looks at my apps, websites and backends **the way an attacker does**. It starts from nothing but my domains and public app build, maps everything an outsider can find, then safely tries the things an attacker would. It then tells the result as **attack scenarios**: step-by-step stories of how someone would get into an account, your data or your AWS account, with each step marked as working, blocked or untested, and the one fix that breaks the chain. The results become a fix plan a coding agent like Claude can work through.
+A security scanner for macOS (14+), written in SwiftUI, that looks at your apps, websites and backends **the way an attacker does**. It starts from nothing but my domains and public app build, maps everything an outsider can find, then safely tries the things an attacker would. It then tells the result as **attack scenarios**: step-by-step stories of how someone would get into an account, your data or your AWS account, with each step marked as working, blocked or untested, and the one fix that breaks the chain. The results become a fix plan a coding agent like Claude can work through.
 
 ![DanielSecurity: attack scenarios for a demo app, each a numbered chain of steps marked works, blocked or untested, with the step to fix highlighted](docs/screenshot.png)
 
