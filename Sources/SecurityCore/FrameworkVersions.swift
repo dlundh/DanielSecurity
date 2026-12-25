@@ -2,7 +2,8 @@ import Foundation
 
 // Known-vulnerable software versions.
 // Versions are fingerprinted passively (headers, generator tags, asset URLs, JavaScript bundles) and matched
-// against public feeds: OSV (npm packages such as next, react-dom), WordPress's own stable-check API,
+// against public feeds: OSV (npm packages such as next, react-dom), WordPress's own stable-check API
+// (plugins and themes: see WordPressComponents.swift),
 // endoflife.date (PHP, nginx, Apache), and CISA's Known Exploited Vulnerabilities catalogue. Only the feeds
 // are contacted here - never your servers. An active, read-only probe covers the Next.js middleware bypass.
 
@@ -92,13 +93,15 @@ enum Versions {
 
     static func checkAdvisories(ctx: ReconContext, reporter r: Reporter) async {
         let found = ctx.locked { Array(ctx.versions.values) }
+        let components = ctx.locked { ctx.components }
         let hostsWithNext = ctx.locked { ctx.hosts.values.filter { $0.services.contains("Next.js") }.map { $0.name } }
         for h in hostsWithNext where !found.contains(where: { $0.product == "Next.js" && $0.host == h }) {
             r.add(Finding("recon.version.unknown", "Next.js version on \(h) couldn't be read from outside", .info, .exposure, resource: h,
                           fix: "Next.js has had several critical, actively exploited flaws in 2025-2026. Add this site's repo under Source code so DanielSecurity checks the exact version in package-lock.json, and keep `next` on the latest patch release."))
         }
-        guard !found.isEmpty else { return }
+        guard !found.isEmpty || !components.isEmpty else { return }
         let exploited = await kev()
+        await WPScan.check(components, exploited: exploited, r: r)
         var unique: [String: SoftwareVersion] = [:]
         for v in found { unique["\(v.product)|\(v.version)"] = unique["\(v.product)|\(v.version)"] ?? v }
         for v in unique.values.sorted(by: { $0.product < $1.product }) {

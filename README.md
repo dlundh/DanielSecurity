@@ -100,8 +100,14 @@ A shortest-path search then runs from every foothold an attacker can get to "adm
 **Known-exploited software.** Versions are read from outside: Server and X-Powered-By headers, WordPress generator tags and asset versions, and Next.js/React versions from the JavaScript bundles. They're checked against:
 - OSV advisories for npm packages
 - WordPress.org's own stable-check
+- WPVulnerability and the WordPress.org directory, for WordPress plugins and themes
 - endoflife.date (PHP, nginx, Apache, Drupal)
 - CISA's Known Exploited Vulnerabilities catalogue, so "attackers are using this right now" stands out
+
+**WordPress plugins and themes.** On WordPress sites the scan lists the plugins and themes an outsider can see, with their versions:
+- Found through asset URLs on the home page and up to six linked pages, generator tags and comments, and REST API namespaces. It doesn't guess plugin names, so plugins that leave no trace on public pages aren't listed.
+- Versions come from what the plugin prints itself, its `readme.txt`, or a theme's `style.css` (child themes lead to their parent). If only an asset's `?ver=` is visible, the version is marked as a guess and never rates above medium.
+- Flags known vulnerabilities (critical if CISA lists them as exploited), out-of-date versions, plugins withdrawn from WordPress.org, and ones with no update in two years. The feeds are sent the plugin's slug only, never your host name or version.
 
 A read-only probe tests the Next.js middleware authorization bypass (`x-middleware-subrequest`).
 
@@ -134,8 +140,10 @@ A read-only probe tests the Next.js middleware authorization bypass (`x-middlewa
 
 ```bash
 python3 Scripts/vulnerable_server.py 48765 &
-$APP --selftest http://127.0.0.1:48765      # 48 checks: each detector must fire on its vulnerable case and stay quiet on its safe twin
+$APP --selftest http://127.0.0.1:48765      # 58 checks: each detector must fire on its vulnerable case and stay quiet on its safe twin
 ```
+
+Add `--feeds` to also check that the live WordPress feeds still answer in the expected format.
 
 **Benchmark.** DanielSecurity is measured against OWASP Juice Shop, a deliberately vulnerable shop with published flaws, using `Scripts/benchmark/juiceshop.py`. The ground truth is 22 flaws a scanner with two user accounts could find in principle. Current result: **17/22 (77%)**, up from 15/22 before the browser crawl and request-body testing.
 

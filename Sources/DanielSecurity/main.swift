@@ -13,7 +13,7 @@ if args.contains("--selftest") {
     let i = args.firstIndex(of: "--selftest")!
     let server = i + 1 < args.count && args[i + 1].hasPrefix("http") ? args[i + 1] : nil
     MainPump.prepare()
-    let results = MainPump.run { await SelfTest.run(server: server) }
+    let results = MainPump.run { await SelfTest.run(server: server, feeds: args.contains("--feeds")) }
     for t in results { print("\(t.ok ? "PASS" : "FAIL")  \(t.name)  —  \(t.detail)") }
     let failed = results.filter { !$0.ok }.count
     print("\n\(results.count - failed)/\(results.count) passed" + (server == nil ? " (start Scripts/vulnerable_server.py and pass its URL to also test the injection detectors)" : ""))

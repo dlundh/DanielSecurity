@@ -8,12 +8,14 @@ import Security
 public enum SelfTest {
     public struct Result: Sendable { public var name: String; public var ok: Bool; public var detail: String }
 
-    public static func run(server: String?) async -> [Result] {
+    public static func run(server: String?, feeds: Bool = false) async -> [Result] {
         var out: [Result] = []
         out += iamTests()
         out += jwtTests()
         out.append(compatTest())
         out += versionTests()
+        out += wordPressTests()
+        if feeds { out += await feedTests() }
         out.append(Result(name: "IDs: numeric IDs match only as JSON values (no substring false positives)",
                           ok: TestAccounts.hasID(#"{"UserId":27,"x":1}"#, "27") && !TestAccounts.hasID(#"{"price":1.27,"t":"2026-12-27"}"#, "27")
                             && TestAccounts.hasID(#"{"email":"bob@example.com"}"#, "bob@example.com"), detail: ""))
@@ -92,6 +94,85 @@ public enum SelfTest {
         let want = ["IIS 10.0", "Next.js 15.2.3", "PHP 7.4.33", "React 19.1.0", "WordPress 6.4.2"]
         return [Result(name: "Versions: fingerprints from headers, generator tag and bundles", ok: got == want, detail: got.joined(separator: ", ")),
                 Result(name: "Versions: comparison (15.2.3 < 15.10.0, 16.0 > 15.99)", ok: Versions.less("15.2.3", "15.10.0") && !Versions.less("16.0", "15.99"), detail: "")]
+    }
+
+    // MARK: WordPress plugins and themes
+
+    static func wordPressTests() -> [Result] {
+        var out: [Result] = []
+        let page = URL(string: "https://example.com/")!
+        let html = #"""
+        <meta name="generator" content="WooCommerce 8.2.1" />
+        <link href="/wp-content/themes/shop-child/style.css?ver=6.4.2">
+        <script src="https://example.com/wp-content/plugins/contact-form-7/includes/js/index.js?ver=5.3.1"></script>
+        <script src="/wp-content/plugins/slider/assets/lib/swiper.min.js?ver=8.4.5"></script>
+        <script src="/wp-content/plugins/cachey/a.js?ver=1700000000"></script>
+        <script>var x={"u":"https:\/\/example.com\/wp-content\/plugins\/ajaxy\/run.php"}</script>
+        <img src="https://other.test/wp-content/plugins/not-ours/x.png">
+        """#
+        let leads = WPScan.leads(html: html, page: page, coreVersion: "6.4.2", owns: { $0 == "example.com" })
+        func lead(_ s: String) -> WPScan.Lead? { leads.first { $0.slug == s } }
+        out.append(Result(name: "WordPress: plugins and themes read from asset URLs, JSON and generator tags",
+                          ok: Set(leads.filter { $0.sure }.map { $0.slug }) == ["shop-child", "contact-form-7", "slider", "cachey", "ajaxy", "woocommerce"]
+                            && lead("woocommerce")?.printed?.0 == "8.2.1" && lead("contact-form-7")?.assetVersions == ["5.3.1"],
+                          detail: leads.map { $0.slug }.joined(separator: ", ")))
+        out.append(Result(name: "WordPress: core version, bundled libraries and cache-busters aren't taken as plugin versions",
+                          ok: ["shop-child", "slider", "cachey"].allSatisfy { lead($0)?.assetVersions.isEmpty == true }, detail: ""))
+        out.append(Result(name: "WordPress: another site's plugin is not attributed to this one without proof", ok: lead("not-ours")?.sure == false, detail: ""))
+
+        let trunk = WPScan.readme("=== My Plugin ===\nContributors: a\nStable tag: trunk\n\n== Changelog ==\n\n= 2.9.1 =\n* x\n\n= 2.10.0 - 2026-01-01 =\n* y\n")
+        let css = WPScan.stylesheet("/*\nTheme Name: Shop Child\nTemplate: shop\nVersion: 1.2.3\n*/")
+        out.append(Result(name: "WordPress: versions from readme.txt (incl. changelog) and style.css (incl. parent theme)",
+                          ok: trunk?.version == "2.10.0" && css?.version == "1.2.3" && css?.parent == "shop" && WPScan.readme("<html>=== x ===</html>") == nil,
+                          detail: "\(trunk?.version ?? "nil"), \(css?.version ?? "nil")"))
+
+        let null = NSNull()
+        func op(_ lo: Any, _ lop: Any, _ hi: Any, _ hop: Any, _ unfixed: String = "0") -> J { ["min_version": lo, "min_operator": lop, "max_version": hi, "max_operator": hop, "unfixed": unfixed] }
+        out.append(Result(name: "WordPress: advisory ranges (<, <=, between, unfixed)", ok:
+            WPScan.affects("5.3.1", op(null, null, "5.3.2", "lt")) && !WPScan.affects("5.3.2", op(null, null, "5.3.2", "lt"))
+            && WPScan.affects("5.3.2", op(null, null, "5.3.2", "le")) && !WPScan.affects("1.9", op("2.0", "ge", "2.5", "le"))
+            && WPScan.affects("2.0", op("2.0", "ge", "2.5", "le")) && !WPScan.affects("2.0", op("2.0", "gt", "2.5", "le"))
+            && WPScan.affects("9", op(null, null, null, null, "1")) && !WPScan.affects("9", op(null, null, null, null)), detail: ""))
+
+        let feed: J = ["vulnerability": [["name": "Contact Form 7 < 5.3.2", "operator": op(null, null, "5.3.2", "lt"),
+                                          "source": [["id": "CVE-2020-35489", "name": "CVE-2020-35489", "link": "https://example.org/cve"]],
+                                          "impact": ["cvss3": ["score": "10.0"]]] as J]]
+        func judged(_ v: String, exact: Bool = true, kev: [String: J] = [:], dir: J = ["version": "6.0", "last_updated": "2026-11-01 3:04pm GMT"]) -> [Finding] {
+            let r = Reporter(scoper: Scoper([]), decisions: DecisionSet(appRules: [], repoFolders: []))
+            let c = WPComponent(kind: .plugin, slug: "contact-form-7", name: "Contact Form 7", version: v, exact: exact, source: "readme.txt", host: "example.com")
+            _ = WPScan.judge(c, hosts: ["example.com"], vulnData: feed, dir: dir, exploited: kev, now: ISO8601DateFormatter().date(from: "2026-12-24T00:00:00Z")!, r: r)
+            return r.findings
+        }
+        let old = judged("5.3.1"), current = judged("6.0"), behind = judged("5.9"), guess = judged("5.3.1", exact: false), kev = judged("5.3.1", kev: ["CVE-2020-35489": [:]])
+        out.append(Result(name: "WordPress: vulnerable plugin is flagged with its CVE and severity",
+                          ok: old.count == 1 && old[0].checkID == "recon.version.vuln" && old[0].severity == .critical && old[0].evidence.contains("CVE-2020-35489"), detail: old.map { $0.title }.joined(separator: "; ")))
+        out.append(Result(name: "WordPress: patched plugin has no false positive, outdated one is low", ok: current.isEmpty && behind.map { $0.checkID } == ["recon.version.outdated"], detail: ""))
+        out.append(Result(name: "WordPress: guessed version is capped at medium; CISA KEV match is marked exploited",
+                          ok: guess.first?.severity == .medium && kev.first?.checkID == "recon.version.exploited", detail: ""))
+        out.append(Result(name: "WordPress: withdrawn and abandoned plugins are flagged",
+                          ok: judged("6.0", dir: ["error": "closed", "reason": "security-issue", "reason_text": "Security Issue"]).first?.severity == .high
+                            && judged("6.0", dir: ["version": "6.0", "last_updated": "2021-01-01"]).first?.checkID == "recon.wordpress.abandoned", detail: ""))
+        return out
+    }
+
+    /// `--feeds`: the live WordPress feeds still answer in the shape the scanner expects.
+    static func feedTests() async -> [Result] {
+        func c(_ kind: WPComponent.Kind, _ slug: String) -> WPComponent { WPComponent(kind: kind, slug: slug, name: slug, version: nil, exact: false, source: "", host: "") }
+        let vulns = await WPScan.advisories(c(.plugin, "contact-form-7")).map { WPScan.vulnerabilities($0, version: "5.3.1") } ?? []
+        let hit = vulns.first { $0.cves.contains("CVE-2020-35489") }
+        let theme = await WPScan.advisories(c(.theme, "astra")), unknown = await WPScan.advisories(c(.plugin, "zzz-nope-123"))
+        let plugin = await WPScan.directory(c(.plugin, "contact-form-7")), themeDir = await WPScan.directory(c(.theme, "astra"))
+        let closed = await WPScan.directory(c(.plugin, "test-plugin-3")), missing = await WPScan.directory(c(.plugin, "zzz-nope-123"))
+        return [
+            Result(name: "Feed: WPVulnerability lists CVE-2020-35489 for Contact Form 7 5.3.1", ok: hit?.fixed == "5.3.2" && hit?.severity == .critical,
+                   detail: vulns.map { "\($0.cves.first ?? "?") \($0.severity.label) fixed \($0.fixed ?? "-")" }.joined(separator: "; ")),
+            Result(name: "Feed: WPVulnerability answers for themes and unknown slugs", ok: theme?.a("vulnerability").isEmpty == false && unknown != nil && unknown!.a("vulnerability").isEmpty,
+                   detail: "astra: \(theme?.a("vulnerability").count ?? -1)"),
+            Result(name: "Feed: WordPress.org latest version and release date", ok: [plugin, themeDir].allSatisfy { $0?.str("version") != nil && ($0?.s("last_updated").count ?? 0) >= 10 },
+                   detail: [plugin, themeDir].map { "\($0?.s("version") ?? "nil") \($0?.s("last_updated") ?? "nil")" }.joined(separator: "; ")),
+            Result(name: "Feed: WordPress.org tells withdrawn plugins from unknown ones", ok: closed?.s("error") == "closed" && missing != nil && missing?.s("error") != "closed" && missing?.str("version") == nil,
+                   detail: "\(closed?.s("error") ?? "nil") / \(missing?.s("error") ?? "nil")"),
+        ]
     }
 
     // MARK: GitHub Actions workflow audit
@@ -218,6 +299,12 @@ public enum SelfTest {
                           detail: bypass.map { $0.title }.joined(separator: "; ").isEmpty ? "nothing found" : bypass.map { $0.title }.joined(separator: "; ")))
         out.append(Result(name: "Bypass: /locked (properly protected) has no false positive", ok: !bypass.contains { $0.resource.contains("/locked") },
                           detail: bypass.contains { $0.resource.contains("/locked") } ? "false positive" : "clean"))
+
+        // WordPress plugins and themes on a fake site
+        let wp = await WPScan.components(site: base.appendingPathComponent("wp-site/"), http: HTTPClient(), owns: { $0 == "127.0.0.1" })
+        let wpGot = wp.map { "\($0.slug) \($0.version ?? "?")\($0.exact ? "" : "~")" }
+        out.append(Result(name: "WordPress: plugins (linked page, REST API, hidden readme) and child + parent theme found with versions",
+                          ok: wpGot == ["contact-form-7 5.3.1", "hidden-readme 3.1.4~", "redirection 5.4.2", "shop 4.0", "shop-child 1.2.3"], detail: wpGot.joined(separator: ", ")))
 
         // Next.js middleware bypass
         let (g1, hit1) = await atk.middlewareProbe(base.appendingPathComponent("next-protected"))

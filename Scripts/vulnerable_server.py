@@ -106,6 +106,23 @@ class H(BaseHTTPRequestHandler):
             if self.bearer() and not m.group(1) and m.group(2) == CAROL:
                 return self.send(200, json.dumps({"location": {"lat": 1, "lng": 2}, "owner": {"email": "carol@victim.test"}}), "application/json")
             return self.send(404, json.dumps({"error": "not found"}), "application/json")
+        if p.startswith("/wp-site"):            # a small WordPress site: known plugins, child + parent theme
+            c = "/wp-site/wp-content/"
+            head = ('<meta name="generator" content="WordPress 6.4.2" /><link rel="stylesheet" href="' + c + 'themes/shop-child/style.css?ver=6.4.2">'
+                    '<script src="' + c + 'plugins/hidden-readme/app.js?ver=3.1.4"></script><img src="https://elsewhere.test/wp-content/plugins/not-ours/x.png">')
+            pages = {
+                "/wp-site/": ("text/html", "<html><head>" + head + '</head><body><a href="/wp-site/contact/">Contact</a></body></html>'),
+                "/wp-site/contact/": ("text/html", "<html><head>" + head + '<script src="' + c + 'plugins/contact-form-7/includes/js/index.js?ver=5.3.1"></script></head></html>'),
+                "/wp-site/wp-json/": ("application/json", json.dumps({"namespaces": ["oembed/1.0", "wp/v2", "redirection/v1"]})),
+                c + "plugins/contact-form-7/readme.txt": ("text/plain", "=== Contact Form 7 ===\nContributors: x\nStable tag: 5.3.1\n"),
+                c + "plugins/redirection/readme.txt": ("text/plain", "=== Redirection ===\nContributors: x\nStable tag: 5.4.2\n"),
+                c + "themes/shop-child/style.css": ("text/css", "/*\nTheme Name: Shop Child\nTemplate: shop\nVersion: 1.2.3\n*/"),
+                c + "themes/shop/style.css": ("text/css", "/*\nTheme Name: Shop\nVersion: 4.0\n*/"),
+            }
+            key = p + "/" if p in ("/wp-site", "/wp-site/wp-json", "/wp-site/contact") else p
+            if key in pages:
+                return self.send(200, pages[key][1], pages[key][0])
+            return self.send(403 if "hidden-readme" in p else 404, "no", "text/plain")
         if p == "/reset":                      # self-test: fresh voucher and empty cache
             CREDITS["n"] = 1; SAFE_CREDITS["n"] = 1
             with CACHE_LOCK:

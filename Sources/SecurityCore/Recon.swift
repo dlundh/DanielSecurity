@@ -37,6 +37,8 @@ final class ReconContext: @unchecked Sendable {
     private(set) var paths: [String: String] = [:]     // API path -> where seen
     private(set) var params: [String: Set<String>] = [:]  // path or absolute URL (no query) -> query parameter names seen
     private(set) var versions: [String: SoftwareVersion] = [:]  // "product|host" -> detected version
+    private(set) var components: [WPComponent] = []             // WordPress plugins and themes, per host
+    func addComponents(_ c: [WPComponent]) { locked { components += c } }
     private(set) var origins: [String: String] = [:]   // host -> scheme://host[:port] when not plain https
     let domains: [String]
 
@@ -415,6 +417,10 @@ final class Discovery: @unchecked Sendable {
         await resolveAll(ranges)
         await probeAll()
         hostFindings()
+        if !r.cancelled {
+            r.stage("Attacker's view · WordPress plugins and themes", p0 + span * 0.9)
+            await wordPressComponents()
+        }
         r.stage("Attacker's view · matching software versions to known exploits", p0 + span * 0.92)
         await Versions.checkAdvisories(ctx: ctx, reporter: r)
         var looked: [String] = []
