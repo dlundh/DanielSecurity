@@ -127,7 +127,23 @@ public struct Surface: Codable, Sendable {
         public init(kind: String, value: String, source: String) { self.kind = kind; self.value = value; self.source = source }
     }
 
+    /// WordPress core, plugin or theme on a host, with what the advisory feeds say about its version.
+    public struct Component: Codable, Hashable, Sendable, Identifiable {
+        public var host: String
+        public var kind: String                   // "core", "plugin" or "theme"
+        public var slug: String
+        public var name: String
+        public var version: String?
+        public var exact: Bool                    // false: the version is a guess from asset URLs
+        public var latest: String?
+        public var worst: Severity?               // of the known vulnerabilities in this version
+        public var vulnerabilities: [String]      // one line each: CVE, severity, name, fixed version
+        public var note: String                   // up to date, withdrawn, version not visible, …
+        public var id: String { host + "|" + kind + "|" + slug }
+    }
+
     public var hosts: [Host] = []
+    public var components: [Component]?           // optional: reports from older versions don't have it
     public var artifacts: [Artifact] = []
     public var stack: [String] = []              // one-line summary of detected technology
     public init() {}

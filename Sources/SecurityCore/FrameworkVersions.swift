@@ -17,6 +17,10 @@ public struct SoftwareVersion: Codable, Hashable, Sendable {
 enum Versions {
     // MARK: fingerprinting
 
+    /// Core files whose ?ver= is WordPress's own version. Others in wp-includes carry a bundled library's
+    /// (jquery.min.js?ver=3.7.1 is jQuery), so they say nothing about WordPress.
+    static let wpCoreAsset = #"wp-includes\\?/(?:js\\?/wp-(?:emoji-release|embed)(?:\.min)?\.js|css\\?/dist\\?/[A-Za-z0-9_\-\\/]+(?:\.min)?\.css|css\\?/(?:dashicons|classic-themes|admin-bar)(?:\.min)?\.css)\?ver=\d+\.\d+(?:\.\d+)?"#
+
     static func fromResponse(headers h: [String: String], body: String) -> [(String, String, String)] {
         var out: [(String, String, String)] = []
         let server = h["server"] ?? ""
@@ -29,7 +33,7 @@ enum Versions {
         if let v = h["x-aspnet-version"] { out.append(("ASP.NET", v, "X-AspNet-Version header")) }
         if let v = body.firstMatch(#"(?i)<meta[^>]+name=["']generator["'][^>]+content=["']WordPress ([\d.]+)"#).flatMap({ $0.firstMatch(#"[\d.]+$"#) }) {
             out.append(("WordPress", v, "generator tag"))
-        } else if body.contains("/wp-includes/"), let v = body.firstMatch(#"/wp-includes/[^"']+\?ver=(\d+\.\d+(?:\.\d+)?)"#).flatMap({ $0.firstMatch(#"[\d.]+$"#) }) {
+        } else if let v = body.firstMatch(wpCoreAsset).flatMap({ $0.firstMatch(#"[\d.]+$"#) }) {
             out.append(("WordPress", v, "wp-includes asset version"))
         }
         if let v = body.firstMatch(#"(?i)<meta[^>]+name=["']generator["'][^>]+content=["']Drupal (\d+(?:\.\d+)*)"#).flatMap({ $0.firstMatch(#"[\d.]+$"#) }) {
@@ -101,7 +105,11 @@ enum Versions {
         }
         guard !found.isEmpty || !components.isEmpty else { return }
         let exploited = await kev()
-        await WPScan.check(components, exploited: exploited, r: r)
+        ctx.addJudged(await WPScan.check(components, exploited: exploited, r: r))
+        // WordPress sites whose core version stayed hidden still get a row
+        for h in Set(components.map { $0.host }) where !found.contains(where: { $0.product == "WordPress" && $0.host == h }) {
+            ctx.addJudged([Surface.Component(host: h, kind: "core", slug: "wordpress", name: "WordPress", version: nil, exact: false, vulnerabilities: [], note: "version not visible")])
+        }
         var unique: [String: SoftwareVersion] = [:]
         for v in found { unique["\(v.product)|\(v.version)"] = unique["\(v.product)|\(v.version)"] ?? v }
         for v in unique.values.sorted(by: { $0.product < $1.product }) {
@@ -113,7 +121,13 @@ enum Versions {
             if let pkg = npmPackages[v.product] {
                 await npmAdvisories(v, pkg: pkg, res: res, exploited: exploited, r: r)
             } else if v.product == "WordPress" {
-                await wordpress(v, res: res, r: r)
+                let (latest, status) = await wordpress(v, res: res, r: r)
+                ctx.addJudged(hosts.map {
+                    Surface.Component(host: $0, kind: "core", slug: "wordpress", name: "WordPress", version: v.version, exact: true, latest: latest,
+                                      worst: status == "insecure" ? .high : nil,
+                                      vulnerabilities: status == "insecure" ? ["WordPress.org marks \(v.version) as insecure"] : [],
+                                      note: ["insecure": "known security holes", "outdated": "out of date", "latest": "up to date"][status] ?? "WordPress.org doesn't know this version")
+                })
             } else if let slug = eolProducts[v.product] {
                 await endOfLife(v, slug: slug, res: res, r: r)
             }
@@ -153,8 +167,8 @@ enum Versions {
                         + (kevHits.isEmpty ? [] : [PathStep("Known exploited", kevHits.prefix(3).joined(separator: ", "))])))
     }
 
-    static func wordpress(_ v: SoftwareVersion, res: String, r: Reporter) async {
-        guard let j = await getJSON("https://api.wordpress.org/core/stable-check/1.0/") as? [String: String] else { return }
+    static func wordpress(_ v: SoftwareVersion, res: String, r: Reporter) async -> (latest: String?, status: String) {
+        guard let j = await getJSON("https://api.wordpress.org/core/stable-check/1.0/") as? [String: String] else { return (nil, "") }
         let latest = j.first { $0.value == "latest" }?.key ?? "the latest version"
         switch j[v.version] {
         case "insecure":
@@ -170,6 +184,7 @@ enum Versions {
             r.add(Finding("recon.version.ok", "WordPress is up to date (\(v.version))", .pass, .exposure, resource: res))
         default: break
         }
+        return (j.first { $0.value == "latest" }?.key, j[v.version] ?? "")
     }
 
     static func endOfLife(_ v: SoftwareVersion, slug: String, res: String, r: Reporter) async {

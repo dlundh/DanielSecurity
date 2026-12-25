@@ -104,6 +104,10 @@ enum WPScan {
         return out.values.sorted { ($0.kind.rawValue, $0.slug) < ($1.kind.rawValue, $1.slug) }
     }
 
+    static func feedVersion(_ xml: String) -> String? {
+        captures(xml, #"<generator>https?://(?:www\.)?wordpress\.org/\?v=(\d+(?:\.\d+)+)"#).first?[1]
+    }
+
     /// Plugin readme.txt: display name and version. "Stable tag: trunk" falls back to the newest changelog heading.
     static func readme(_ t: String) -> (name: String, version: String?)? {
         guard let title = captures(t, #"(?m)^\s*\x{FEFF}?===\s*(.+?)\s*===\s*$"#).first?[1],
@@ -165,7 +169,7 @@ enum WPScan {
     // MARK: discovery
 
     /// Plugins and themes on one WordPress site, with versions where they can be read.
-    static func components(site: URL, http: HTTPClient, owns: @escaping (String) -> Bool) async -> [WPComponent] {
+    static func components(site: URL, http: HTTPClient, core knownCore: String? = nil, owns: @escaping (String) -> Bool) async -> [WPComponent] {
         guard let host = site.host?.lowercased() else { return [] }
         func body(_ r: HTTPResult) -> String { String(decoding: r.body.prefix(2_000_000), as: UTF8.self) }
         var home = await http.fetch(site, timeout: 12)
@@ -175,7 +179,7 @@ enum WPScan {
         }
         guard home.status == 200 else { return [] }
         let html = body(home)
-        let core = Versions.fromResponse(headers: [:], body: html).first { $0.0 == "WordPress" }?.1
+        let core = knownCore ?? Versions.fromResponse(headers: [:], body: html).first { $0.0 == "WordPress" }?.1
 
         // Plugins often load only on the pages that use them (contact form, shop), so read a few linked pages too.
         var pages: [URL] = [], seen: Set<String> = [home.url.path, site.path, "", "/"]
@@ -269,12 +273,12 @@ enum WPScan {
     // MARK: findings
 
     /// Findings for one component version (same version on several hosts is one finding). Returns a line for the inventory.
-    static func judge(_ c: WPComponent, hosts: [String], vulnData: J?, dir: J?, exploited: [String: J], now: Date = Date(), r: Reporter) -> (line: String, bad: Bool) {
+    static func judge(_ c: WPComponent, hosts: [String], vulnData: J?, dir: J?, exploited: [String: J], now: Date = Date(), r: Reporter) -> (line: String, bad: Bool, items: [Surface.Component]) {
         let res = "\(c.label) (\(c.kind.rawValue) \(c.slug)) on \(hosts.joined(separator: ", "))"
         let latest = dir?.str("version")
         let closed = dir?.s("error") == "closed" || dir?.b("closed") == true
         var bad = false
-        var status: [String] = []
+        var status: [String] = [], advisoryLines: [String] = [], worst: Severity?
 
         if let v = c.version, let data = vulnData {
             let hits = vulnerabilities(data, version: v)
@@ -289,6 +293,7 @@ enum WPScan {
                 let lines = hits.map { h in
                     "\(h.cves.first.map { $0 + " " } ?? "")[\(h.severity.label.lowercased())\(h.cves.contains { exploited[$0] != nil } ? ", EXPLOITED IN THE WILD" : "")]: \(h.name.prefix(120))\(h.fixed.map { " - fixed in \($0)" } ?? "")"
                 }
+                (advisoryLines, worst) = (lines, sev)
                 let title = !c.exact ? "\(c.name) looks like \(v), which has known vulnerabilities"
                     : kev.isEmpty ? "\(c.name) \(v) has \(hits.count) known vulnerabilit\(hits.count == 1 ? "y" : "ies")"
                     : "\(c.name) \(v) has a vulnerability that attackers are actively exploiting"
@@ -338,11 +343,15 @@ enum WPScan {
         }
         if vulnData == nil { status.append("vulnerability feed unavailable") }
         if dir == nil { status.append("WordPress.org unavailable") }
-        return ("\(c.kind == .theme ? "Theme" : "Plugin"): \(c.label) - \(status.joined(separator: "; "))\(c.version == nil ? "" : " [\(c.source)]")", bad)
+        let items = hosts.map {
+            Surface.Component(host: $0, kind: c.kind.rawValue, slug: c.slug, name: c.name, version: c.version, exact: c.exact, latest: closed ? nil : latest,
+                              worst: worst, vulnerabilities: advisoryLines, note: status.filter { !$0.hasSuffix("known vulnerability") && !$0.hasSuffix("known vulnerabilities") && !$0.hasPrefix("latest is") }.joined(separator: "; "))
+        }
+        return ("\(c.kind == .theme ? "Theme" : "Plugin"): \(c.label) - \(status.joined(separator: "; "))\(c.version == nil ? "" : " [\(c.source)]")", bad, items)
     }
 
-    static func check(_ found: [WPComponent], exploited: [String: J], r: Reporter) async {
-        guard !found.isEmpty else { return }
+    static func check(_ found: [WPComponent], exploited: [String: J], r: Reporter) async -> [Surface.Component] {
+        guard !found.isEmpty else { return [] }
         final class Feeds: @unchecked Sendable {
             let lock = NSLock(); var data: [String: (J?, J?)] = [:]
             func put(_ k: String, _ v: (J?, J?)) { lock.lock(); data[k] = v; lock.unlock() }
@@ -354,11 +363,13 @@ enum WPScan {
             async let v = advisories(c), d = directory(c)
             feeds.put(key(c), (await v, await d))
         }
+        var items: [Surface.Component] = []
         var lines: [String: [String]] = [:], bad = Set<String>(), blind = Set<String>()
         let groups = Dictionary(grouping: found) { "\(key($0))|\($0.version ?? "")|\($0.exact)" }
         for (_, g) in groups.sorted(by: { $0.key < $1.key }) {
             let c = g[0], hosts = Array(Set(g.map { $0.host })).sorted(), f = feeds.data[key(c)] ?? (nil, nil)
             let verdict = judge(c, hosts: hosts, vulnData: f.0, dir: f.1, exploited: exploited, r: r)
+            items += verdict.items
             for h in hosts {
                 lines[h, default: []].append(verdict.line)
                 if verdict.bad { bad.insert(h) }
@@ -374,6 +385,7 @@ enum WPScan {
                 r.add(Finding("recon.wordpress.ok", "Visible WordPress plugins and themes on \(h) are up to date with no known vulnerabilities", .pass, .exposure, resource: h))
             }
         }
+        return items
     }
 }
 
@@ -384,7 +396,12 @@ extension Discovery {
         guard !hosts.isEmpty else { return }
         await forEachConcurrently(Array(hosts), limit: 3) { [self] h in
             guard !r.cancelled, let site = URL(string: ctx.origin(h) + "/") else { return }
-            let found = await WPScan.components(site: site, http: http, owns: { self.ctx.owns($0) })
+            var core = ctx.locked { ctx.versions["WordPress|\(h)"]?.version }
+            if core == nil {        // the RSS feed often still names the version when the pages don't
+                let feed = await http.fetch(site.appendingPathComponent("feed/"), timeout: 12)
+                if feed.status == 200, let v = WPScan.feedVersion(feed.text) { ctx.addVersion("WordPress", v, host: h, source: "RSS feed generator tag"); core = v }
+            }
+            let found = await WPScan.components(site: site, http: http, core: core, owns: { self.ctx.owns($0) })
             ctx.addComponents(found)
             note("WordPress: \(found.filter { $0.kind == .plugin }.count) plugins and \(found.filter { $0.kind == .theme }.count) themes on \(h)")
         }

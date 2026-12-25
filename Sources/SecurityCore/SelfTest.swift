@@ -126,6 +126,13 @@ public enum SelfTest {
                           ok: trunk?.version == "2.10.0" && css?.version == "1.2.3" && css?.parent == "shop" && WPScan.readme("<html>=== x ===</html>") == nil,
                           detail: "\(trunk?.version ?? "nil"), \(css?.version ?? "nil")"))
 
+        func core(_ b: String) -> String? { Versions.fromResponse(headers: [:], body: b).first { $0.0 == "WordPress" }?.1 }
+        out.append(Result(name: "WordPress: bundled jQuery's version isn't taken as the WordPress version",
+                          ok: core(#"<script src="/wp-includes/js/jquery/jquery.min.js?ver=3.7.1"></script>"#) == nil
+                            && core(#"<script src="/wp-includes/js/jquery/jquery.min.js?ver=3.7.1"></script><link href="/wp-includes/css/dist/block-library/style.min.css?ver=6.4.2">"#) == "6.4.2"
+                            && core(#"{"concatemoji":"https:\/\/x.test\/wp-includes\/js\/wp-emoji-release.min.js?ver=6.4.2"}"#) == "6.4.2"
+                            && WPScan.feedVersion("<generator>https://wordpress.org/?v=6.4.2</generator>") == "6.4.2", detail: ""))
+
         let null = NSNull()
         func op(_ lo: Any, _ lop: Any, _ hi: Any, _ hop: Any, _ unfixed: String = "0") -> J { ["min_version": lo, "min_operator": lop, "max_version": hi, "max_operator": hop, "unfixed": unfixed] }
         out.append(Result(name: "WordPress: advisory ranges (<, <=, between, unfixed)", ok:

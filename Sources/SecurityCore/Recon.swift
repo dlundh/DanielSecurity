@@ -39,6 +39,8 @@ final class ReconContext: @unchecked Sendable {
     private(set) var versions: [String: SoftwareVersion] = [:]  // "product|host" -> detected version
     private(set) var components: [WPComponent] = []             // WordPress plugins and themes, per host
     func addComponents(_ c: [WPComponent]) { locked { components += c } }
+    private(set) var judged: [Surface.Component] = []           // the same, matched against the advisory feeds
+    func addJudged(_ c: [Surface.Component]) { locked { judged += c } }
     private(set) var origins: [String: String] = [:]   // host -> scheme://host[:port] when not plain https
     let domains: [String]
 
@@ -128,6 +130,7 @@ final class ReconContext: @unchecked Sendable {
             s.hosts = hosts.values.sorted { ($0.status == nil ? 1 : 0, $0.name) < ($1.status == nil ? 1 : 0, $1.name) }
             s.artifacts = found.map { Surface.Artifact(kind: $0.kind.rawValue, value: $0.display, source: $0.source) }
                 + paths.sorted { $0.key < $1.key }.prefix(60).map { Surface.Artifact(kind: "API path", value: $0.key, source: $0.value) }
+            s.components = judged
             var stack = Set<String>()
             for h in hosts.values {
                 if !["", "-", "Other"].contains(h.provider) { stack.insert(h.provider) }

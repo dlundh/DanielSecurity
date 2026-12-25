@@ -124,6 +124,7 @@ struct ProjectDashboard: View {
             .padding(.top, 10)
             ForEach(waysIn) { f in card(f) }
         }
+        if live == nil, let c = report?.surface?.components, !c.isEmpty { ComponentsTable(components: c).padding(.top, 10) }
         ForEach(Severity.allCases, id: \.self) { sev in
             let group = rest.filter { $0.severity == sev }
             if !group.isEmpty {

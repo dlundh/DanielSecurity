@@ -22,6 +22,7 @@ struct SurfaceView: View {
                         }
                     }
                 }
+                if let c = s.components, !c.isEmpty { ComponentsTable(components: c) }
                 hosts(s)
                 artifacts(s)
             }
